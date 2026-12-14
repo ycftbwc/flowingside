@@ -6,7 +6,7 @@ Designed around speed-first unconfigurable defaults, aggressive SQLite WAL cachi
 
 ## Key Features
 
-- **BitTorrent Engine (`libtorrent-rasterbar 2.1.2`)**
+- **BitTorrent Engine (`libtorrent-rasterbar 2.x`)**
   - Supports `.torrent` files, `.torrent` URLs, and `magnet:` URIs (BitTorrent v1, v2 / BEP 52, and hybrid torrents).
   - Peer discovery: DHT (aggressive lookups + persistent routing table), PEX, LSD, WebTorrent (`STUN`), HTTP/HTTPS/UDP trackers, and Web Seeds.
   - Automatic tracker list syncing & health scoring from `ngosang/trackerslist`, `XIU2/TrackersListCollection`, and `kris3713/UltimateBTTrackersList` (with `ETag`/`If-Modified-Since` caching).
@@ -23,13 +23,102 @@ Designed around speed-first unconfigurable defaults, aggressive SQLite WAL cachi
   - Aggressive SQLite WAL cache (`cache.db`) for torrent metadata, fast-resume, peers, trackers, URL headers, host capabilities, and stream manifests.
   - Minimal `config.toml` **only** for `[shutdown]`, `[remote]` (Basic/Bearer HTTP JSON API), and `[auto_download]` (`inotify` `.torrent` watch directories + RSS/Atom feed polling).
 
-## Supported Operating Systems & Prebuilt Releases
+## Installation
 
-Prebuilt binaries (verified via unit + E2E tests in GitHub Actions) are published on [GitHub Releases](https://github.com/ycftbwc/flowingside/releases) for:
-- **Linux**: Ubuntu (`x86_64`, `arm64`), Debian (`x86_64`), Fedora (`x86_64`), Arch Linux (`x86_64`), openSUSE Tumbleweed (`x86_64`), Alpine Linux (`x86_64` musl)
-- **BSD**: FreeBSD (`amd64`), OpenBSD (`amd64`), NetBSD (`amd64`)
+Prebuilt stripped release binaries (verified via unit + E2E tests in GitHub Actions) are published on [GitHub Releases](https://github.com/ycftbwc/flowingside/releases/latest):
 
-## Build & Test
+| OS / Distro | Architecture | Release Asset |
+| :--- | :--- | :--- |
+| Ubuntu 24.04+ | `x86_64` | `flowingside-linux-x86_64-ubuntu` |
+| Ubuntu 24.04+ | `arm64` | `flowingside-linux-arm64-ubuntu` |
+| Debian 13 (Trixie)+ | `x86_64` | `flowingside-linux-x86_64-debian` |
+| Fedora | `x86_64` | `flowingside-linux-x86_64-fedora` |
+| Arch Linux | `x86_64` | `flowingside-linux-x86_64-arch` |
+| openSUSE Tumbleweed | `x86_64` | `flowingside-linux-x86_64-opensuse` |
+| Alpine Linux (`musl`) | `x86_64` | `flowingside-linux-x86_64-alpine-musl` |
+| FreeBSD | `amd64` | `flowingside-freebsd-amd64` |
+| OpenBSD | `amd64` | `flowingside-openbsd-amd64` |
+| NetBSD | `amd64` | `flowingside-netbsd-amd64` |
+
+### 1. Install runtime dependencies
+
+Install the shared libraries for your OS (`ffmpeg` / `ffmpeg-free` is **optional** and only needed when remuxing HLS or DASH streams):
+
+- **Ubuntu 24.04 / Debian 13 (Trixie)**:
+  ```bash
+  sudo apt update
+  sudo apt install -y libtorrent-rasterbar2.0t64 libcurl4t64 libssh2-1t64 libsqlite3-0 liburing2 libpugixml1v5 libssl3t64 zlib1g libzstd1
+  # Optional for HLS/DASH streams:
+  sudo apt install -y ffmpeg
+  ```
+- **Fedora**:
+  ```bash
+  sudo dnf install -y rb_libtorrent libcurl libssh2 sqlite-libs liburing pugixml openssl-libs zlib-ng-compat libzstd
+  # Optional for HLS/DASH streams:
+  sudo dnf install -y ffmpeg-free
+  ```
+- **Arch Linux**:
+  ```bash
+  sudo pacman -S --needed libtorrent-rasterbar curl libssh2 sqlite liburing pugixml openssl zlib zstd
+  # Optional for HLS/DASH streams:
+  sudo pacman -S --needed ffmpeg
+  ```
+- **openSUSE Tumbleweed**:
+  ```bash
+  sudo zypper install -y libtorrent-rasterbar2_1 libcurl4 libssh2-1 libsqlite3-0 liburing2 libpugixml1 libopenssl3 libz1 libzstd1
+  # Optional for HLS/DASH streams:
+  sudo zypper install -y ffmpeg
+  ```
+- **Alpine Linux (`musl`)**:
+  ```sh
+  apk add libstdc++ libtorrent-rasterbar libcurl libssh2 sqlite-libs liburing pugixml libssl3 libcrypto3 zlib zstd-libs
+  # Optional for HLS/DASH streams:
+  apk add ffmpeg
+  ```
+- **FreeBSD**:
+  ```sh
+  pkg install -y libtorrent-rasterbar2 boost-libs curl libssh2 sqlite3 pugixml zstd
+  # Optional for HLS/DASH streams:
+  pkg install -y ffmpeg
+  ```
+- **OpenBSD**:
+  ```sh
+  doas pkg_add libtorrent-rasterbar boost curl libssh2 sqlite3 pugixml zstd
+  # Optional for HLS/DASH streams:
+  doas pkg_add ffmpeg
+  ```
+- **NetBSD**:
+  ```sh
+  pkgin install libtorrent-rasterbar boost-libs curl libssh2 sqlite3 pugixml zstd
+  # Or with pkg_add: /usr/sbin/pkg_add libtorrent-rasterbar boost-libs curl libssh2 sqlite3 pugixml zstd
+  # If /usr/pkg/lib is not in your dynamic loader path, add:
+  export LD_LIBRARY_PATH="/usr/pkg/lib:${LD_LIBRARY_PATH:-}"
+  ```
+
+### 2. Download, verify checksum, and install
+
+Set `ASSET` to your target from the table above (for example `flowingside-linux-x86_64-ubuntu`), verify its SHA-256 checksum, and place the binary on your `PATH`:
+
+```bash
+ASSET="flowingside-linux-x86_64-ubuntu"
+BASE_URL="https://github.com/ycftbwc/flowingside/releases/latest/download"
+
+curl -fsSLO "$BASE_URL/$ASSET"
+curl -fsSLO "$BASE_URL/SHA256SUMS.txt"
+
+# Verify checksum (Linux: sha256sum; FreeBSD/OpenBSD: grep "$ASSET" SHA256SUMS.txt and compare with `sha256 "$ASSET"`; NetBSD: `cksum -a sha256 "$ASSET"`)
+sha256sum --ignore-missing -c SHA256SUMS.txt
+
+chmod +x "$ASSET"
+
+# System-wide install (or user-only: mkdir -p ~/.local/bin && mv "$ASSET" ~/.local/bin/flowingside)
+sudo install -m 0755 "$ASSET" /usr/local/bin/flowingside
+rm -f SHA256SUMS.txt
+
+flowingside --help
+```
+
+## Build from Source
 
 System dependencies: C++23 compiler (`g++` or `clang++`), `pkg-config`/`pkgconf`, `libtorrent-rasterbar`, `boost`, `libcurl`, `libssh2`, `sqlite3`, `pugixml`, `openssl`, `zlib`, `zstd`, `ffmpeg`, and `liburing` (optional on Linux).
 
