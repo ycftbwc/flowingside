@@ -1,0 +1,532 @@
+#include "sftp_engine.hpp"
+#include "common.hpp"
+#include "disk_writer.hpp"
+
+#include <libssh2.h>
+#include <libssh2_sftp.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace fs_app {
+
+namespace {
+
+struct SftpUrl {
+    std::string user;
+    std::string pass;
+    std::string host;
+    int port = 22;
+    std::string remote_path;
+    bool valid = false;
+};
+
+SftpUrl parse_sftp_url(const std::string& url) {
+    SftpUrl u;
+    if (!starts_with_icase(url, "sftp://")) return u;
+    std::string rest = url.substr(7);
+    size_t slash = rest.find('/');
+    if (slash == std::string::npos) return u;
+    std::string auth = rest.substr(0, slash);
+    u.remote_path = url_decode(rest.substr(slash));
+
+    size_t at = auth.rfind('@');
+    std::string hostport = auth;
+    if (at != std::string::npos) {
+        std::string userpass = auth.substr(0, at);
+        hostport = auth.substr(at + 1);
+        size_t colon = userpass.find(':');
+        if (colon != std::string::npos) {
+            u.user = url_decode(userpass.substr(0, colon));
+            u.pass = url_decode(userpass.substr(colon + 1));
+        } else {
+            u.user = url_decode(userpass);
+        }
+    }
+    if (u.user.empty()) {
+        if (const char* env_u = std::getenv("USER"); env_u && *env_u) u.user = env_u;
+        else u.user = "anonymous";
+    }
+
+    if (!hostport.empty() && hostport.front() == '[') {
+        size_t close = hostport.find(']');
+        if (close == std::string::npos) return u;
+        u.host = hostport.substr(1, close - 1);
+        if (close + 1 < hostport.size() && hostport[close + 1] == ':') {
+            u.port = std::stoi(hostport.substr(close + 2));
+        }
+    } else {
+        size_t colon = hostport.rfind(':');
+        if (colon != std::string::npos) {
+            u.host = hostport.substr(0, colon);
+            try {
+                u.port = std::stoi(hostport.substr(colon + 1));
+            } catch (...) {
+                return u;
+            }
+        } else {
+            u.host = hostport;
+        }
+    }
+    u.valid = !u.host.empty() && !u.remote_path.empty() && u.port > 0 && u.port <= 65535;
+    return u;
+}
+
+int connect_tcp(const std::string& host, int port, std::string& resolved_ip, std::string& err) {
+    struct addrinfo hints {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    std::string port_s = std::to_string(port);
+    int rc = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res);
+    if (rc != 0 || !res) {
+        err = std::string("DNS failed: ") + gai_strerror(rc);
+        return -1;
+    }
+    int sock = -1;
+    for (auto* p = res; p; p = p->ai_next) {
+        sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (sock < 0) continue;
+        if (::connect(sock, p->ai_addr, p->ai_addrlen) == 0) {
+            char buf[INET6_ADDRSTRLEN] = {};
+            ::getnameinfo(p->ai_addr, p->ai_addrlen, buf, sizeof(buf), nullptr, 0, NI_NUMERICHOST);
+            resolved_ip = buf;
+            break;
+        }
+        ::close(sock);
+        sock = -1;
+    }
+    ::freeaddrinfo(res);
+    if (sock < 0) err = "TCP connect failed to " + host + ":" + port_s;
+    return sock;
+}
+
+struct SftpConn {
+    int sock = -1;
+    LIBSSH2_SESSION* session = nullptr;
+    LIBSSH2_SFTP* sftp = nullptr;
+    std::string resolved_ip;
+
+    ~SftpConn() { close(); }
+    void close() {
+        if (sftp) { libssh2_sftp_shutdown(sftp); sftp = nullptr; }
+        if (session) {
+            libssh2_session_disconnect(session, "Normal Shutdown");
+            libssh2_session_free(session);
+            session = nullptr;
+        }
+        if (sock >= 0) { ::close(sock); sock = -1; }
+    }
+};
+
+bool open_sftp_conn(const SftpUrl& u, SftpConn& c, std::string& err) {
+    c.sock = connect_tcp(u.host, u.port, c.resolved_ip, err);
+    if (c.sock < 0) return false;
+
+    c.session = libssh2_session_init();
+    if (!c.session) { err = "libssh2_session_init failed"; return false; }
+    libssh2_session_set_blocking(c.session, 1);
+
+    if (libssh2_session_handshake(c.session, c.sock) != 0) {
+        char* msg = nullptr;
+        libssh2_session_last_error(c.session, &msg, nullptr, 0);
+        err = std::string("SSH handshake failed: ") + (msg ? msg : "unknown");
+        return false;
+    }
+
+    bool authed = false;
+    if (!u.pass.empty()) {
+        if (libssh2_userauth_password(c.session, u.user.c_str(), u.pass.c_str()) == 0) {
+            authed = true;
+        }
+    }
+
+    if (!authed) {
+        LIBSSH2_AGENT* agent = libssh2_agent_init(c.session);
+        if (agent && libssh2_agent_connect(agent) == 0) {
+            if (libssh2_agent_list_identities(agent) == 0) {
+                struct libssh2_agent_publickey* id = nullptr;
+                struct libssh2_agent_publickey* prev = nullptr;
+                while (libssh2_agent_get_identity(agent, &id, prev) == 0) {
+                    if (libssh2_agent_userauth(agent, u.user.c_str(), id) == 0) {
+                        authed = true;
+                        break;
+                    }
+                    prev = id;
+                }
+            }
+            libssh2_agent_disconnect(agent);
+        }
+        if (agent) libssh2_agent_free(agent);
+    }
+
+    if (!authed) {
+        if (const char* home = std::getenv("HOME"); home && *home) {
+            std::filesystem::path ssh_dir = std::filesystem::path(home) / ".ssh";
+            for (const char* key_name : {"id_ed25519", "id_ecdsa", "id_rsa"}) {
+                auto priv = ssh_dir / key_name;
+                auto pub = ssh_dir / (std::string(key_name) + ".pub");
+                if (std::filesystem::exists(priv)) {
+                    const char* pub_c = std::filesystem::exists(pub) ? pub.c_str() : nullptr;
+                    if (libssh2_userauth_publickey_fromfile(c.session, u.user.c_str(),
+                                                            pub_c, priv.c_str(), nullptr) == 0) {
+                        authed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!authed && u.pass.empty()) {
+        if (libssh2_userauth_password(c.session, u.user.c_str(), "") == 0) authed = true;
+    }
+
+    if (!authed) {
+        err = "SFTP authentication failed";
+        return false;
+    }
+
+    c.sftp = libssh2_sftp_init(c.session);
+    if (!c.sftp) {
+        err = "libssh2_sftp_init failed";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+SftpEngine::SftpEngine(CacheDB& db) : db_(db) {
+    static std::once_flag once;
+    std::call_once(once, [] { libssh2_init(0); });
+}
+
+SftpEngine::~SftpEngine() = default;
+
+Json SftpEngine::probe(const std::string& url, bool force_live) {
+    if (!force_live) {
+        if (auto cached = db_.get_url_meta(url)) {
+            Json j = Json::object();
+            j["kind"] = "sftp";
+            j["url"] = cached->url;
+            j["protocol"] = "sftp";
+            j["content_length"] = cached->content_length;
+            j["accept_ranges"] = cached->accept_ranges;
+            j["filename"] = cached->filename;
+            j["resolved_ips"] = cached->resolved_ips;
+            j["rtt_ms"] = cached->rtt_ms;
+            j["cache_hit"] = true;
+            return j;
+        }
+    }
+
+    SftpUrl su = parse_sftp_url(url);
+    if (!su.valid) {
+        Json e = Json::object();
+        e["error"] = "Invalid SFTP URL";
+        return e;
+    }
+
+    int64_t t0 = now_ms();
+    SftpConn conn;
+    std::string err;
+    if (!open_sftp_conn(su, conn, err)) {
+        Json e = Json::object();
+        e["error"] = err;
+        return e;
+    }
+
+    LIBSSH2_SFTP_ATTRIBUTES attrs {};
+    if (libssh2_sftp_stat(conn.sftp, su.remote_path.c_str(), &attrs) != 0) {
+        Json e = Json::object();
+        e["error"] = "SFTP stat failed for " + su.remote_path;
+        return e;
+    }
+
+    double rtt = static_cast<double>(now_ms() - t0);
+    std::string fname = std::filesystem::path(su.remote_path).filename().string();
+    if (fname.empty()) fname = "download";
+
+    UrlMetaRecord rec;
+    rec.url = url;
+    rec.final_url = url;
+    rec.protocol = "sftp";
+    rec.status_code = 200;
+    rec.content_length = (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) ? static_cast<int64_t>(attrs.filesize) : -1;
+    rec.accept_ranges = true;
+    rec.filename = sanitize_name(fname);
+    rec.resolved_ips = conn.resolved_ip;
+    rec.rtt_ms = rtt;
+    rec.probed_at = now_unix();
+    db_.upsert_url_meta(rec);
+
+    Json j = Json::object();
+    j["kind"] = "sftp";
+    j["url"] = url;
+    j["protocol"] = "sftp";
+    j["content_length"] = rec.content_length;
+    j["accept_ranges"] = true;
+    j["filename"] = rec.filename;
+    j["resolved_ips"] = rec.resolved_ips;
+    j["rtt_ms"] = rec.rtt_ms;
+    j["cache_hit"] = false;
+    return j;
+}
+
+bool SftpEngine::download(const TaskRecord& task,
+                          const std::filesystem::path& output_dir,
+                          std::atomic<bool>& pause_flag,
+                          std::atomic<bool>& cancel_flag,
+                          const std::function<void(const DirectProgress&)>& on_progress,
+                          std::string& err) {
+    SftpUrl su = parse_sftp_url(task.source);
+    if (!su.valid) {
+        err = "Invalid SFTP URL";
+        return false;
+    }
+
+    Json pinfo = probe(task.source, true);
+    if (pinfo.contains("error")) {
+        err = pinfo.get("error").as_string();
+        return false;
+    }
+    int64_t cl = pinfo.get("content_length").as_int(-1);
+    uint64_t total_size = cl > 0 ? static_cast<uint64_t>(cl) : 0;
+    std::string fname = !task.output_filename.empty()
+                            ? sanitize_name(task.output_filename)
+                            : pinfo.get("filename").as_string_or("download");
+    std::filesystem::path out_file = output_dir / fname;
+
+    auto existing = db_.get_segments(task.id);
+    bool is_resume = !existing.empty() && std::filesystem::exists(out_file);
+
+    DiskWriter writer;
+    if (!writer.open(out_file, total_size, !is_resume && total_size > 0, err)) {
+        return false;
+    }
+
+    struct SegState {
+        int idx = 0;
+        uint64_t start = 0;
+        uint64_t pos = 0;
+        uint64_t end = 0;
+        bool done = false;
+    };
+
+    std::mutex seg_mu;
+    std::vector<SegState> segs;
+    constexpr int kMaxConns = 8;
+    if (is_resume) {
+        for (const auto& s : existing) {
+            segs.push_back({s.seg_idx, s.start_byte, s.pos_byte, s.end_byte, s.status == "done"});
+        }
+    } else if (total_size >= 2ULL * 1024 * 1024) {
+        uint64_t chunk = total_size / kMaxConns;
+        for (int i = 0; i < kMaxConns; ++i) {
+            uint64_t st = static_cast<uint64_t>(i) * chunk;
+            uint64_t en = (i == kMaxConns - 1) ? (total_size - 1) : (st + chunk - 1);
+            segs.push_back({i, st, st, en, false});
+        }
+    } else {
+        segs.push_back({0, 0, 0, total_size > 0 ? total_size - 1 : UINT64_MAX, false});
+    }
+
+    std::atomic<bool> failed{false};
+    std::string fail_msg;
+    std::mutex err_mu;
+
+    int num_workers = (total_size >= 2ULL * 1024 * 1024) ? std::min<int>(kMaxConns, static_cast<int>(segs.size())) : 1;
+    std::vector<std::thread> threads;
+
+    auto worker_fn = [&](int worker_idx) {
+        SftpConn conn;
+        std::string werr;
+        if (!open_sftp_conn(su, conn, werr)) {
+            if (worker_idx == 0) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                fail_msg = werr;
+                failed.store(true);
+            }
+            return;
+        }
+        LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(conn.sftp, su.remote_path.c_str(), LIBSSH2_FXF_READ, 0);
+        if (!fh) {
+            if (worker_idx == 0) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                fail_msg = "libssh2_sftp_open failed";
+                failed.store(true);
+            }
+            return;
+        }
+
+        // 480,000 bytes = 16 * 30,000 (aligned to libssh2 MAX_SFTP_READ_SIZE)
+        std::vector<char> buf(480000);
+        while (!pause_flag.load() && !cancel_flag.load() && !failed.load()) {
+            int seg_id = -1;
+            uint64_t cur_pos = 0;
+            uint64_t cur_end = 0;
+            {
+                std::lock_guard<std::mutex> lk(seg_mu);
+                // Pick first unfinished segment assigned or steal half of largest remaining
+                if (worker_idx < static_cast<int>(segs.size()) && !segs[worker_idx].done &&
+                    segs[worker_idx].pos <= segs[worker_idx].end) {
+                    seg_id = worker_idx;
+                } else {
+                    int best = -1;
+                    uint64_t best_rem = 0;
+                    for (int i = 0; i < static_cast<int>(segs.size()); ++i) {
+                        if (!segs[i].done && segs[i].end >= segs[i].pos) {
+                            uint64_t rem = segs[i].end - segs[i].pos + 1;
+                            if (rem > best_rem) {
+                                best_rem = rem;
+                                best = i;
+                            }
+                        }
+                    }
+                    if (best >= 0 && best_rem >= 512 * 1024) {
+                        uint64_t mid = segs[best].pos + best_rem / 2;
+                        uint64_t old_end = segs[best].end;
+                        segs[best].end = mid;
+                        int new_idx = static_cast<int>(segs.size());
+                        segs.push_back({new_idx, mid + 1, mid + 1, old_end, false});
+                        seg_id = new_idx;
+                    } else if (best >= 0 && segs[best].pos == segs[best].start) {
+                        seg_id = best;
+                    }
+                }
+                if (seg_id < 0) break;
+                cur_pos = segs[seg_id].pos;
+                cur_end = segs[seg_id].end;
+            }
+
+            libssh2_sftp_seek64(fh, cur_pos);
+            while (!pause_flag.load() && !cancel_flag.load() && !failed.load()) {
+                uint64_t limit = (cur_end == UINT64_MAX) ? buf.size() : std::min<uint64_t>(buf.size(), cur_end - cur_pos + 1);
+                if (limit == 0) break;
+                ssize_t n = libssh2_sftp_read(fh, buf.data(), static_cast<size_t>(limit));
+                if (n == 0) {
+                    std::lock_guard<std::mutex> lk(seg_mu);
+                    segs[seg_id].done = true;
+                    break;
+                }
+                if (n < 0) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    fail_msg = "libssh2_sftp_read failed";
+                    failed.store(true);
+                    break;
+                }
+                std::string w_err;
+                if (!writer.write_at(cur_pos, buf.data(), static_cast<size_t>(n), w_err)) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    fail_msg = w_err;
+                    failed.store(true);
+                    break;
+                }
+                cur_pos += static_cast<uint64_t>(n);
+                std::lock_guard<std::mutex> lk(seg_mu);
+                segs[seg_id].pos = cur_pos;
+                cur_end = segs[seg_id].end;  // May have been shrunk by a thief
+                if (cur_end != UINT64_MAX && cur_pos > cur_end) {
+                    segs[seg_id].done = true;
+                    break;
+                }
+            }
+        }
+        libssh2_sftp_close(fh);
+    };
+
+    for (int i = 0; i < num_workers; ++i) {
+        threads.emplace_back(worker_fn, i);
+    }
+
+    auto last_report = std::chrono::steady_clock::now();
+    uint64_t last_bytes = 0;
+    while (true) {
+        bool any_alive = false;
+        uint64_t dl = 0;
+        {
+            std::lock_guard<std::mutex> lk(seg_mu);
+            for (const auto& s : segs) {
+                dl += (s.pos > s.start) ? (s.pos - s.start) : 0;
+                if (!s.done && s.pos <= s.end) any_alive = true;
+            }
+        }
+        auto now = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(now - last_report).count();
+        if (dt >= 0.5) {
+            double spd = (dl >= last_bytes && dt > 0.0) ? (dl - last_bytes) / dt : 0.0;
+            last_bytes = dl;
+            last_report = now;
+            if (on_progress) {
+                DirectProgress dp;
+                dp.task_id = task.id;
+                dp.status = "downloading";
+                dp.total_bytes = total_size;
+                dp.downloaded_bytes = dl;
+                dp.speed_bps = spd;
+                dp.eta_seconds = (spd > 1.0 && total_size > dl) ? static_cast<int64_t>((total_size - dl) / spd) : -1;
+                dp.final_filename = fname;
+                on_progress(dp);
+            }
+            // Checkpoint segments
+            std::vector<SegmentRecord> recs;
+            std::lock_guard<std::mutex> lk(seg_mu);
+            for (const auto& s : segs) {
+                recs.push_back({task.id, s.idx, task.source, s.start, s.pos, s.end, s.done ? "done" : "active", 0});
+            }
+            db_.replace_segments(task.id, recs);
+        }
+        if (!any_alive || pause_flag.load() || cancel_flag.load() || failed.load()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    for (auto& t : threads) {
+        if (t.joinable()) t.join();
+    }
+
+    std::string flush_err;
+    writer.close(flush_err);
+    if (failed.load()) {
+        err = fail_msg;
+        return false;
+    }
+    if (!flush_err.empty()) {
+        err = flush_err;
+        return false;
+    }
+
+    if (pause_flag.load() || cancel_flag.load()) {
+        std::vector<SegmentRecord> recs;
+        std::lock_guard<std::mutex> lk(seg_mu);
+        for (const auto& s : segs) {
+            recs.push_back({task.id, s.idx, task.source, s.start, s.pos, s.end, s.done ? "done" : "active", 0});
+        }
+        db_.replace_segments(task.id, recs);
+        return false;
+    }
+
+    db_.clear_segments(task.id);
+    if (on_progress) {
+        DirectProgress dp;
+        dp.task_id = task.id;
+        dp.status = "completed";
+        dp.total_bytes = total_size ? total_size : last_bytes;
+        dp.downloaded_bytes = dp.total_bytes;
+        dp.speed_bps = 0.0;
+        dp.eta_seconds = 0;
+        dp.final_filename = fname;
+        on_progress(dp);
+    }
+    return true;
+}
+
+}  // namespace fs_app

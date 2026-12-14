@@ -1,0 +1,796 @@
+#include "daemon.hpp"
+#include "common.hpp"
+
+#include <csignal>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <filesystem>
+#include <sstream>
+
+namespace fs_app {
+
+namespace {
+std::atomic<bool>* g_sig_stop = nullptr;
+void signal_handler(int) {
+    if (g_sig_stop) g_sig_stop->store(true);
+}
+
+Json task_to_json(const TaskRecord& t, int64_t now_ts) {
+    Json j = Json::object();
+    j["id"] = t.id;
+    j["type"] = t.type;
+    j["source"] = t.source;
+    j["name"] = t.name;
+    j["location"] = t.location;
+    j["output_filename"] = t.output_filename;
+    j["selected_files"] = t.selected_files;
+    j["status"] = t.status;
+    j["created_at"] = t.created_at;
+    j["scheduled_at"] = t.scheduled_at;
+    j["started_at"] = t.started_at;
+    j["finished_at"] = t.finished_at;
+    j["total_bytes"] = static_cast<int64_t>(t.total_bytes);
+    j["downloaded_bytes"] = static_cast<int64_t>(t.downloaded_bytes);
+    j["uploaded_bytes"] = static_cast<int64_t>(t.uploaded_bytes);
+    j["speed_bps"] = t.speed_bps;
+    int64_t eta = t.eta_seconds;
+    if (t.status == "scheduled" && t.scheduled_at > 0) {
+        eta = std::max<int64_t>(0, t.scheduled_at - now_ts);
+    }
+    j["eta_seconds"] = eta;
+    j["error_msg"] = t.error_msg;
+    return j;
+}
+}  // namespace
+
+Daemon::Daemon() = default;
+
+Daemon::~Daemon() {
+    release_pid_lock();
+}
+
+bool Daemon::acquire_pid_lock() {
+    ensure_app_dirs();
+    auto pid_path = runtime_dir() / "daemon.pid";
+    pid_fd_ = ::open(pid_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (pid_fd_ < 0) return false;
+    if (::flock(pid_fd_, LOCK_EX | LOCK_NB) != 0) {
+        ::close(pid_fd_);
+        pid_fd_ = -1;
+        return false;
+    }
+    ::ftruncate(pid_fd_, 0);
+    std::string pid_s = std::to_string(::getpid()) + "\n";
+    ::write(pid_fd_, pid_s.data(), pid_s.size());
+    return true;
+}
+
+void Daemon::release_pid_lock() {
+    if (pid_fd_ >= 0) {
+        ::flock(pid_fd_, LOCK_UN);
+        ::close(pid_fd_);
+        pid_fd_ = -1;
+        std::error_code ec;
+        std::filesystem::remove(runtime_dir() / "daemon.pid", ec);
+    }
+}
+
+int Daemon::run() {
+    ensure_app_dirs();
+    init_logger(state_dir() / "daemon.log", LogLevel::Info);
+
+    if (!acquire_pid_lock()) {
+        log_info("Another daemon already holds lock; exiting");
+        return 0;
+    }
+
+    g_sig_stop = &stop_requested_;
+    std::signal(SIGINT, signal_handler);
+    std::signal(SIGTERM, signal_handler);
+    std::signal(SIGPIPE, SIG_IGN);
+
+    cfg_ = Config::load();
+    db_ = std::make_unique<CacheDB>(cache_dir() / "cache.db");
+    trackers_ = std::make_unique<TrackerManager>(*db_);
+    direct_ = std::make_unique<DirectEngine>(*db_);
+    sftp_ = std::make_unique<SftpEngine>(*db_);
+    stream_ = std::make_unique<StreamEngine>(*db_, *direct_);
+
+    torrent_ = std::make_unique<TorrentEngine>(*db_, *trackers_, [this](const TorrentStatusUpdate& u) {
+        auto cur = db_->get_task(u.task_id);
+        if (!cur) return;
+        std::string name = u.name.empty() ? cur->name : u.name;
+        TaskRecord upd = *cur;
+        upd.name = name;
+        upd.status = u.status;
+        upd.total_bytes = u.total_bytes;
+        upd.downloaded_bytes = u.downloaded_bytes;
+        upd.uploaded_bytes = u.uploaded_bytes;
+        upd.speed_bps = u.speed_bps;
+        upd.eta_seconds = u.eta_seconds;
+        upd.error_msg = u.error_msg;
+        if (upd.status == "completed" && upd.finished_at == 0) upd.finished_at = now_unix();
+        db_->update_task(upd);
+        if (upd.status == "downloading") last_activity_ms_.store(now_ms());
+    });
+    torrent_->start(cache_dir());
+
+    auto_dl_ = std::make_unique<AutoDownloader>(cfg_, *db_, *direct_, [this](const std::string& src, const std::string& out_dir) {
+        std::string cwd = out_dir.empty() ? state_dir().string() : out_dir;
+        return enqueue_download(src, out_dir, cwd, "", "", 0);
+    });
+
+    ipc_ = std::make_unique<IpcServer>(runtime_dir() / "daemon.sock", [this](const Json& req) {
+        last_activity_ms_.store(now_ms());
+        return handle_rpc(req);
+    });
+    if (!ipc_->start()) {
+        log_error("Failed to start IPC server");
+        return 1;
+    }
+
+    if (cfg_.remote_is_active()) {
+        remote_ = std::make_unique<RemoteApi>(cfg_, [this](const std::string& m, const std::string& p, const Json& b) {
+            last_activity_ms_.store(now_ms());
+            return handle_http(m, p, b);
+        });
+        remote_->start();
+    }
+
+    tracker_thread_ = std::thread([this] {
+        trackers_->sync_lists(false);
+    });
+
+    auto_dl_->start();
+
+    // Resume any tasks left in queued/downloading state from an unexpected crash
+    for (const auto& t : db_->list_tasks()) {
+        if (t.type != "shutdown" && (t.status == "downloading" || t.status == "queued" || t.status == "probing")) {
+            launch_task(t);
+        }
+    }
+
+    start_ms_ = now_ms();
+    last_activity_ms_.store(start_ms_);
+    log_info("flowingside daemon started pid=" + std::to_string(::getpid()));
+
+    while (!stop_requested_.load()) {
+        reap_finished_workers();
+        tick_scheduler_and_shutdown();
+
+        if (!has_pending_work() &&
+            !cfg_.remote_is_active() &&
+            !cfg_.auto_download_is_active() &&
+            auto_dl_->initial_pass_done()) {
+            int64_t idle_for = now_ms() - last_activity_ms_.load();
+            if (idle_for >= 1500) {
+                log_info("No active/scheduled tasks remaining; auto-exiting cleanly");
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+
+    log_info("Daemon shutting down...");
+    if (ipc_) ipc_->stop();
+    if (remote_) remote_->stop();
+    if (auto_dl_) auto_dl_->stop();
+
+    // Stop active worker threads cleanly
+    std::vector<std::shared_ptr<WorkerHandle>> to_join;
+    {
+        std::lock_guard<std::mutex> lk(workers_mu_);
+        for (auto& [id, wh] : workers_) {
+            wh->pause_flag.store(true);
+            to_join.push_back(wh);
+        }
+    }
+    for (auto& wh : to_join) {
+        if (wh->thread.joinable()) wh->thread.join();
+    }
+    if (tracker_thread_.joinable()) tracker_thread_.join();
+    if (torrent_) torrent_->shutdown();
+    db_.reset();
+    release_pid_lock();
+    return 0;
+}
+
+int64_t Daemon::enqueue_download(const std::string& source,
+                                 const std::string& location,
+                                 const std::string& caller_cwd,
+                                 const std::string& output_filename,
+                                 const std::string& selected_files,
+                                 int64_t scheduled_at) {
+    TaskRecord t;
+    SourceKind kind = classify_source(source);
+    switch (kind) {
+        case SourceKind::TorrentFile:
+        case SourceKind::TorrentUrl:
+        case SourceKind::Magnet:
+            t.type = "torrent";
+            break;
+        case SourceKind::Sftp:
+            t.type = "sftp";
+            break;
+        case SourceKind::Stream:
+            t.type = "stream";
+            break;
+        case SourceKind::DirectUrl:
+            t.type = "direct";
+            break;
+    }
+    t.source = source;
+    t.name = derive_name_from_source(source);
+    t.location = location.empty() ? caller_cwd : location;
+    t.caller_cwd = caller_cwd;
+    t.output_filename = output_filename;
+    t.selected_files = selected_files;
+    t.created_at = now_unix();
+    t.scheduled_at = scheduled_at;
+    t.status = (scheduled_at > t.created_at) ? "scheduled" : "queued";
+
+    int64_t id = db_->create_task(t);
+    t.id = id;
+    if (t.status == "queued") {
+        launch_task(t);
+    }
+    return id;
+}
+
+int64_t Daemon::enqueue_shutdown(int64_t delay_seconds, bool on_finish) {
+    TaskRecord t;
+    t.type = "shutdown";
+    t.source = cfg_.shutdown.command;
+    t.name = on_finish ? "System shutdown (on finish)" : ("System shutdown (" + format_duration(delay_seconds) + ")");
+    t.location = "-";
+    t.caller_cwd = "-";
+    t.created_at = now_unix();
+    if (on_finish) {
+        t.scheduled_at = 0;
+        t.eta_seconds = 0;
+    } else {
+        t.scheduled_at = t.created_at + delay_seconds;
+        t.eta_seconds = delay_seconds;
+    }
+    t.status = "scheduled";
+    return db_->create_task(t);
+}
+
+void Daemon::launch_task(const TaskRecord& task_in) {
+    TaskRecord task = task_in;
+    task.status = "downloading";
+    if (task.started_at == 0) task.started_at = now_unix();
+    db_->update_task(task);
+
+    if (task.type == "torrent") {
+        std::string err;
+        if (!torrent_->add_task(task, err)) {
+            task.status = "failed";
+            task.error_msg = err;
+            db_->update_task(task);
+        }
+        return;
+    }
+
+    auto wh = std::make_shared<WorkerHandle>();
+    {
+        std::lock_guard<std::mutex> lk(workers_mu_);
+        if (workers_.contains(task.id)) return;
+        workers_[task.id] = wh;
+    }
+
+    wh->thread = std::thread([this, task, wh]() mutable {
+        std::string effective_type = task.type;
+        if (effective_type == "direct") {
+            Json p = direct_->probe(task.source, false);
+            std::string ct = to_lower(p.get("content_type").as_string());
+            if (ct.find("mpegurl") != std::string::npos || ct.find("dash+xml") != std::string::npos) {
+                effective_type = "stream";
+                task.type = "stream";
+                db_->update_task(task);
+            }
+        }
+
+        std::optional<std::string> loc_opt;
+        if (!task.location.empty()) loc_opt = task.location;
+        std::filesystem::path out_dir = resolve_download_dir(loc_opt, task.caller_cwd, task.name);
+
+        auto on_prog = [this](const DirectProgress& dp) {
+            auto cur = db_->get_task(dp.task_id);
+            if (!cur) return;
+            TaskRecord upd = *cur;
+            upd.status = dp.status;
+            if (dp.total_bytes > 0) upd.total_bytes = dp.total_bytes;
+            upd.downloaded_bytes = dp.downloaded_bytes;
+            upd.speed_bps = dp.speed_bps;
+            upd.eta_seconds = dp.eta_seconds;
+            upd.error_msg = dp.error_msg;
+            if (upd.status == "completed" && upd.finished_at == 0) upd.finished_at = now_unix();
+            db_->update_task(upd);
+            if (upd.status == "downloading") last_activity_ms_.store(now_ms());
+        };
+
+        std::string err;
+        bool ok = false;
+        if (effective_type == "sftp") {
+            ok = sftp_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, err);
+        } else if (effective_type == "stream") {
+            ok = stream_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, err);
+        } else {
+            ok = direct_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, err);
+        }
+
+        if (!ok) {
+            auto cur = db_->get_task(task.id);
+            if (cur) {
+                TaskRecord upd = *cur;
+                if (wh->cancel_flag.load()) upd.status = "cancelled";
+                else if (wh->pause_flag.load()) upd.status = "paused";
+                else {
+                    upd.status = "failed";
+                    upd.error_msg = err;
+                }
+                upd.speed_bps = 0.0;
+                db_->update_task(upd);
+            }
+        }
+        last_activity_ms_.store(now_ms());
+    });
+}
+
+void Daemon::reap_finished_workers() {
+    std::vector<std::shared_ptr<WorkerHandle>> finished;
+    {
+        std::lock_guard<std::mutex> lk(workers_mu_);
+        for (auto it = workers_.begin(); it != workers_.end();) {
+            auto cur = db_->get_task(it->first);
+            if (!cur || cur->status == "completed" || cur->status == "failed" ||
+                cur->status == "paused" || cur->status == "cancelled") {
+                finished.push_back(it->second);
+                it = workers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& wh : finished) {
+        if (wh->thread.joinable()) wh->thread.join();
+    }
+}
+
+void Daemon::tick_scheduler_and_shutdown() {
+    int64_t now = now_unix();
+    auto tasks = db_->list_tasks();
+    bool any_active_downloads = false;
+    for (const auto& t : tasks) {
+        if (t.type != "shutdown" &&
+            (t.status == "downloading" || t.status == "queued" || t.status == "probing" || t.status == "scheduled")) {
+            any_active_downloads = true;
+        }
+    }
+
+    for (auto& t : tasks) {
+        if (t.status != "scheduled") continue;
+        if (t.type != "shutdown") {
+            if (now >= t.scheduled_at) {
+                log_info("Scheduled task #" + std::to_string(t.id) + " starting now");
+                launch_task(t);
+            }
+        } else {
+            bool trigger = false;
+            if (t.scheduled_at == 0) {
+                // On-finish shutdown
+                trigger = !any_active_downloads;
+            } else if (now >= t.scheduled_at) {
+                trigger = true;
+            } else {
+                // Update countdown ETA
+                t.eta_seconds = std::max<int64_t>(0, t.scheduled_at - now);
+                db_->update_task(t);
+            }
+            if (trigger) {
+                t.status = "completed";
+                t.finished_at = now;
+                t.eta_seconds = 0;
+                db_->update_task(t);
+                log_info("Shutdown task #" + std::to_string(t.id) + " triggered: " + cfg_.shutdown.command);
+                if (const char* dry = std::getenv("FLOWINGSIDE_DRY_RUN_SHUTDOWN"); dry && *dry == '1') {
+                    log_info("Dry-run shutdown enabled; skipping command execution");
+                } else {
+                    std::system(cfg_.shutdown.command.c_str());
+                }
+                stop_requested_.store(true);
+            }
+        }
+    }
+}
+
+bool Daemon::has_pending_work() {
+    for (const auto& t : db_->list_tasks()) {
+        if (t.status == "queued" || t.status == "probing" ||
+            t.status == "downloading" || t.status == "scheduled") {
+            return true;
+        }
+    }
+    std::lock_guard<std::mutex> lk(workers_mu_);
+    return !workers_.empty();
+}
+
+bool Daemon::pause_single_task(int64_t task_id) {
+    auto cur = db_->get_task(task_id);
+    if (!cur) return false;
+    if (cur->type == "torrent") {
+        torrent_->pause_task(task_id);
+    } else {
+        std::shared_ptr<WorkerHandle> wh;
+        {
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            if (auto it = workers_.find(task_id); it != workers_.end()) wh = it->second;
+        }
+        if (wh) {
+            wh->pause_flag.store(true);
+            if (wh->thread.joinable()) wh->thread.join();
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            workers_.erase(task_id);
+        }
+    }
+    TaskRecord upd = *cur;
+    if (upd.status != "completed") {
+        upd.status = "paused";
+        upd.speed_bps = 0.0;
+        db_->update_task(upd);
+    }
+    return true;
+}
+
+bool Daemon::resume_single_task(int64_t task_id) {
+    auto cur = db_->get_task(task_id);
+    if (!cur) return false;
+    if (cur->type == "shutdown") {
+        TaskRecord upd = *cur;
+        upd.status = "scheduled";
+        db_->update_task(upd);
+        return true;
+    }
+    if (cur->type == "torrent") {
+        if (!torrent_->resume_task(task_id)) {
+            launch_task(*cur);
+        } else {
+            TaskRecord upd = *cur;
+            upd.status = "downloading";
+            db_->update_task(upd);
+        }
+        return true;
+    }
+    launch_task(*cur);
+    return true;
+}
+
+bool Daemon::remove_single_task(int64_t task_id, bool delete_files) {
+    auto cur = db_->get_task(task_id);
+    if (!cur) return false;
+    if (cur->type == "torrent") {
+        torrent_->remove_task(task_id, delete_files);
+    } else {
+        std::shared_ptr<WorkerHandle> wh;
+        {
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            if (auto it = workers_.find(task_id); it != workers_.end()) wh = it->second;
+        }
+        if (wh) {
+            wh->cancel_flag.store(true);
+            if (wh->thread.joinable()) wh->thread.join();
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            workers_.erase(task_id);
+        }
+        if (delete_files && !cur->location.empty() && cur->location != "-") {
+            std::optional<std::string> loc_opt = cur->location;
+            auto dir = resolve_download_dir(loc_opt, cur->caller_cwd, cur->name);
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    }
+    return db_->delete_task(task_id);
+}
+
+void Daemon::pause_all_and_stop() {
+    auto tasks = db_->list_tasks();
+    for (const auto& t : tasks) {
+        if (t.status == "downloading" || t.status == "queued" || t.status == "probing") {
+            pause_single_task(t.id);
+        }
+    }
+    stop_requested_.store(true);
+}
+
+Json Daemon::probe_any(const std::string& source) {
+    SourceKind k = classify_source(source);
+    if (k == SourceKind::TorrentFile || k == SourceKind::TorrentUrl || k == SourceKind::Magnet) {
+        return torrent_->probe_torrent(source);
+    }
+    if (k == SourceKind::Sftp) {
+        return sftp_->probe(source);
+    }
+    if (k == SourceKind::Stream) {
+        return stream_->probe(source);
+    }
+    Json j = direct_->probe(source);
+    std::string ct = to_lower(j.get("content_type").as_string());
+    if (ct.find("mpegurl") != std::string::npos || ct.find("dash+xml") != std::string::npos) {
+        return stream_->probe(source);
+    }
+    return j;
+}
+
+Json Daemon::build_tasks_response() {
+    int64_t now_ts = now_unix();
+    auto tasks = db_->list_tasks();
+    sort_tasks_by_eta(tasks, now_ts);
+    Json arr = Json::array();
+    for (const auto& t : tasks) arr.push_back(task_to_json(t, now_ts));
+    Json resp = Json::object();
+    resp["ok"] = true;
+    resp["tasks"] = std::move(arr);
+    return resp;
+}
+
+Json Daemon::build_status_response() {
+    int64_t now_ts = now_unix();
+    auto tasks = db_->list_tasks();
+    int active = 0, paused = 0, scheduled = 0, completed = 0, failed = 0;
+    double total_down_bps = 0.0;
+    for (const auto& t : tasks) {
+        if (t.status == "downloading" || t.status == "probing" || t.status == "queued") {
+            ++active;
+            total_down_bps += t.speed_bps;
+        } else if (t.status == "paused") ++paused;
+        else if (t.status == "scheduled") ++scheduled;
+        else if (t.status == "completed") ++completed;
+        else if (t.status == "failed") ++failed;
+    }
+
+    Json resp = Json::object();
+    resp["ok"] = true;
+    resp["daemon_running"] = true;
+    resp["pid"] = static_cast<int64_t>(::getpid());
+    resp["uptime_seconds"] = (now_ms() - start_ms_) / 1000;
+    resp["total_down_bps"] = total_down_bps;
+    resp["counts"] = Json(JsonObject{
+        {"active", Json(active)},
+        {"paused", Json(paused)},
+        {"scheduled", Json(scheduled)},
+        {"completed", Json(completed)},
+        {"failed", Json(failed)},
+    });
+    resp["torrent_engine"] = torrent_->get_status_info();
+    resp["cache"] = db_->get_cache_stats();
+    resp["remote_api"] = Json(JsonObject{
+        {"enabled", Json(remote_ && remote_->is_running())},
+        {"bind", Json(cfg_.remote.bind)},
+        {"port", Json(remote_ ? remote_->port() : cfg_.remote.port)},
+    });
+    resp["auto_download"] = Json(JsonObject{
+        {"enabled", Json(cfg_.auto_download_is_active())},
+        {"watch_dirs", Json(static_cast<int64_t>(cfg_.auto_download.watch_dirs.size()))},
+        {"rss_feeds", Json(static_cast<int64_t>(cfg_.auto_download.rss_feeds.size()))},
+    });
+    resp["tracker_last_sync"] = trackers_->last_sync_unix();
+    resp["timestamp"] = now_ts;
+    return resp;
+}
+
+Json Daemon::handle_rpc(const Json& req) {
+    std::string cmd = req.get("cmd").as_string();
+    Json resp = Json::object();
+    resp["ok"] = true;
+
+    if (cmd == "ping" || cmd == "start") {
+        return resp;
+    }
+    if (cmd == "status") {
+        return build_status_response();
+    }
+    if (cmd == "tasks") {
+        return build_tasks_response();
+    }
+    if (cmd == "info") {
+        Json out = Json::array();
+        for (const auto& s : req.get("sources").as_array()) {
+            out.push_back(probe_any(s.as_string()));
+        }
+        resp["items"] = std::move(out);
+        return resp;
+    }
+    if (cmd == "add") {
+        std::string loc = req.get("location").as_string();
+        std::string cwd = req.get("cwd").as_string_or(state_dir().string());
+        std::string fn = req.get("filename").as_string();
+        std::string files = req.get("files").as_string();
+        int64_t sched_sec = req.get("schedule_seconds").as_int(-1);
+        int64_t sched_at = (sched_sec > 0) ? (now_unix() + sched_sec) : 0;
+
+        Json created = Json::array();
+        const auto& sources = req.get("sources").as_array();
+        for (const auto& s : sources) {
+            std::string single_fn = (sources.size() == 1) ? fn : "";
+            int64_t id = enqueue_download(s.as_string(), loc, cwd, single_fn, files, sched_at);
+            created.push_back(id);
+        }
+        if (req.contains("shutdown_seconds") && !req.get("shutdown_seconds").is_null()) {
+            int64_t sd = req.get("shutdown_seconds").as_int(0);
+            int64_t sid = enqueue_shutdown(sd, sd == 0);
+            created.push_back(sid);
+        }
+        resp["created_ids"] = std::move(created);
+        return resp;
+    }
+    if (cmd == "remove") {
+        bool del_files = req.get("delete_files").as_bool(false);
+        Json removed = Json::array();
+        for (const auto& idv : req.get("ids").as_array()) {
+            int64_t id = idv.as_int(0);
+            if (remove_single_task(id, del_files)) removed.push_back(id);
+        }
+        resp["removed_ids"] = std::move(removed);
+        return resp;
+    }
+    if (cmd == "pause") {
+        std::string target = req.get("target").as_string();
+        Json affected = Json::array();
+        if (target == "all") {
+            for (const auto& t : db_->list_tasks()) {
+                if (t.status == "downloading" || t.status == "queued" || t.status == "probing") {
+                    if (pause_single_task(t.id)) affected.push_back(t.id);
+                }
+            }
+        } else {
+            for (const auto& idv : req.get("ids").as_array()) {
+                int64_t id = idv.as_int(0);
+                if (pause_single_task(id)) affected.push_back(id);
+            }
+        }
+        resp["paused_ids"] = std::move(affected);
+        return resp;
+    }
+    if (cmd == "resume") {
+        std::string target = req.get("target").as_string();
+        Json affected = Json::array();
+        if (target == "all") {
+            for (const auto& t : db_->list_tasks()) {
+                if (t.status == "paused" || t.status == "failed") {
+                    if (resume_single_task(t.id)) affected.push_back(t.id);
+                }
+            }
+        } else {
+            for (const auto& idv : req.get("ids").as_array()) {
+                int64_t id = idv.as_int(0);
+                if (resume_single_task(id)) affected.push_back(id);
+            }
+        }
+        resp["resumed_ids"] = std::move(affected);
+        return resp;
+    }
+    if (cmd == "edit") {
+        int64_t id = req.get("id").as_int(0);
+        auto cur = db_->get_task(id);
+        if (!cur) {
+            resp["ok"] = false;
+            resp["error"] = "Task not found";
+            return resp;
+        }
+        TaskRecord upd = *cur;
+        if (req.contains("location")) upd.location = req.get("location").as_string();
+        if (req.contains("filename")) upd.output_filename = req.get("filename").as_string();
+        if (req.contains("source")) upd.source = req.get("source").as_string();
+        if (req.contains("files")) {
+            upd.selected_files = req.get("files").as_string();
+            if (upd.type == "torrent") torrent_->update_file_selection(id, upd.selected_files);
+        }
+        if (req.contains("schedule_seconds")) {
+            int64_t sec = req.get("schedule_seconds").as_int(0);
+            upd.scheduled_at = (sec > 0) ? (now_unix() + sec) : 0;
+            if (sec > 0 && upd.status != "completed") upd.status = "scheduled";
+        }
+        if (req.contains("shutdown_seconds") && upd.type == "shutdown") {
+            int64_t sec = req.get("shutdown_seconds").as_int(0);
+            upd.scheduled_at = (sec > 0) ? (now_unix() + sec) : 0;
+            upd.eta_seconds = sec;
+            upd.name = (sec == 0) ? "System shutdown (on finish)" : ("System shutdown (" + format_duration(sec) + ")");
+        }
+        if (req.contains("add_tracker") && upd.type == "torrent") {
+            torrent_->add_tracker_to_task(id, req.get("add_tracker").as_string());
+        }
+        db_->update_task(upd);
+        resp["task"] = task_to_json(upd, now_unix());
+        return resp;
+    }
+    if (cmd == "stop") {
+        pause_all_and_stop();
+        return resp;
+    }
+
+    resp["ok"] = false;
+    resp["error"] = "Unknown command: " + cmd;
+    return resp;
+}
+
+Json Daemon::handle_http(const std::string& method, const std::string& path, const Json& body) {
+    if (method == "GET" && path == "/api/v1/status") return build_status_response();
+    if (method == "GET" && path == "/api/v1/tasks") return build_tasks_response();
+    if (method == "POST" && path == "/api/v1/tasks") {
+        Json req = body;
+        req["cmd"] = "add";
+        Json r = handle_rpc(req);
+        r["_http_status"] = 201;
+        return r;
+    }
+    if (method == "POST" && path == "/api/v1/info") {
+        Json req = body;
+        req["cmd"] = "info";
+        return handle_rpc(req);
+    }
+    if (method == "POST" && path == "/api/v1/stop") {
+        Json req = Json::object();
+        req["cmd"] = "stop";
+        return handle_rpc(req);
+    }
+
+    // /api/v1/tasks/:id[/action]
+    const std::string prefix = "/api/v1/tasks/";
+    if (path.starts_with(prefix)) {
+        std::string rest = path.substr(prefix.size());
+        size_t slash = rest.find('/');
+        std::string id_s = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+        std::string action = (slash == std::string::npos) ? "" : rest.substr(slash + 1);
+        int64_t id = 0;
+        try { id = std::stoll(id_s); } catch (...) {
+            Json e = Json::object();
+            e["_http_status"] = 400;
+            e["error"] = "Invalid task id";
+            return e;
+        }
+        if (method == "GET" && action.empty()) {
+            auto t = db_->get_task(id);
+            if (!t) {
+                Json e = Json::object();
+                e["_http_status"] = 404;
+                e["error"] = "Not found";
+                return e;
+            }
+            return task_to_json(*t, now_unix());
+        }
+        if (method == "DELETE" && action.empty()) {
+            Json req = Json::object();
+            req["cmd"] = "remove";
+            Json ids = Json::array();
+            ids.push_back(id);
+            req["ids"] = std::move(ids);
+            return handle_rpc(req);
+        }
+        if (method == "PATCH" && action.empty()) {
+            Json req = body;
+            req["cmd"] = "edit";
+            req["id"] = id;
+            return handle_rpc(req);
+        }
+        if (method == "POST" && (action == "pause" || action == "resume")) {
+            Json req = Json::object();
+            req["cmd"] = action;
+            Json ids = Json::array();
+            ids.push_back(id);
+            req["ids"] = std::move(ids);
+            return handle_rpc(req);
+        }
+    }
+
+    Json e = Json::object();
+    e["_http_status"] = 404;
+    e["error"] = "Endpoint not found";
+    return e;
+}
+
+}  // namespace fs_app

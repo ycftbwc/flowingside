@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""Comprehensive end-to-end test suite for flowingside."""
+import base64
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "build" / "flowingside"
+TEST_ROOT = ROOT / "build" / "e2e_sandbox"
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def run_cli(args: list[str], env: dict[str, str], cwd: Path, check: bool = True, timeout: int = 20) -> subprocess.CompletedProcess:
+    res = subprocess.run(
+        [str(BIN)] + args,
+        env=env,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if check and res.returncode != 0:
+        raise AssertionError(f"CLI failed: {args}\nstdout={res.stdout}\nstderr={res.stderr}")
+    return res
+
+
+def wait_for(fn, timeout: float = 20.0, interval: float = 0.2, desc: str = "condition"):
+    t0 = time.monotonic()
+    last_err = None
+    while time.monotonic() - t0 < timeout:
+        try:
+            v = fn()
+            if v:
+                return v
+        except Exception as e:
+            last_err = e
+        time.sleep(interval)
+    raise AssertionError(f"Timed out waiting for {desc} (last_err={last_err})")
+
+
+def make_env(home_dir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    env["FLOWINGSIDE_HOME"] = str(home_dir)
+    env["FLOWINGSIDE_DISABLE_TRACKER_SYNC"] = "1"
+    env["FLOWINGSIDE_ALLOW_LOCAL_TRACKERS"] = "1"
+    env["FLOWINGSIDE_DRY_RUN_SHUTDOWN"] = "1"
+    return env
+
+
+class RangeHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+def make_range_handler(files_map: dict[str, bytes], throttle_delay: float = 0.0, range_hits: list[str] | None = None):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_file(self, head_only: bool):
+            path = self.path.split("?", 1)[0]
+            if path not in files_map:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            data = files_map[path]
+            total = len(data)
+            ctype = "application/octet-stream"
+            if path.endswith(".m3u8"):
+                ctype = "application/vnd.apple.mpegurl"
+            elif path.endswith(".mpd"):
+                ctype = "application/dash+xml"
+            elif path.endswith(".xml"):
+                ctype = "application/rss+xml"
+
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                if range_hits is not None:
+                    range_hits.append(rng)
+                spec = rng[6:].split(",")[0]
+                parts = spec.split("-")
+                start = int(parts[0]) if parts[0] else 0
+                end = int(parts[1]) if len(parts) > 1 and parts[1] else total - 1
+                end = min(end, total - 1)
+                if start > end or start >= total:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                chunk = data[start : end + 1]
+                self.send_response(206)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("ETag", f'"{hashlib.md5(data).hexdigest()}"')
+                self.end_headers()
+                if not head_only:
+                    if throttle_delay > 0:
+                        step = 32768
+                        for i in range(0, len(chunk), step):
+                            self.wfile.write(chunk[i : i + step])
+                            self.wfile.flush()
+                            time.sleep(throttle_delay)
+                    else:
+                        self.wfile.write(chunk)
+                return
+
+            self.send_response(200)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(total))
+            self.send_header("ETag", f'"{hashlib.md5(data).hexdigest()}"')
+            self.end_headers()
+            if not head_only:
+                if throttle_delay > 0:
+                    step = 32768
+                    for i in range(0, len(data), step):
+                        self.wfile.write(data[i : i + step])
+                        self.wfile.flush()
+                        time.sleep(throttle_delay)
+                else:
+                    self.wfile.write(data)
+
+        def do_HEAD(self):
+            self._send_file(head_only=True)
+
+        def do_GET(self):
+            self._send_file(head_only=False)
+
+    return Handler
+
+
+def test_1_start_and_auto_exit(home: Path, work: Path):
+    env = make_env(home)
+    t0 = time.monotonic()
+    res = run_cli(["start"], env, work)
+    dt = time.monotonic() - t0
+    assert dt < 5.0, f"start blocked terminal for {dt:.2f}s"
+
+    sock = home / "run" / "daemon.sock"
+    wait_for(lambda: not sock.exists(), timeout=8.0, desc="daemon auto-exit on idle")
+    print("[PASS] E2E 1: detached start & auto-exit when idle")
+
+
+def test_2_http_segmented_and_dir_rules(home: Path, work: Path):
+    env = make_env(home)
+    payload = os.urandom(4 * 1024 * 1024 + 12345)  # ~4 MiB
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    range_hits: list[str] = []
+
+    port = free_port()
+    srv = RangeHTTPServer(("127.0.0.1", port), make_range_handler({"/bigfile.bin": payload}, range_hits=range_hits))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 2a: Default location (CWD/<name>/<file>)
+        cwd_dir = work / "cwd_dl"
+        cwd_dir.mkdir(parents=True, exist_ok=True)
+        t0 = time.monotonic()
+        run_cli(["add", f"http://127.0.0.1:{port}/bigfile.bin"], env, cwd_dir)
+        assert time.monotonic() - t0 < 5.0, "add blocked terminal"
+
+        out1 = cwd_dir / "bigfile.bin" / "bigfile.bin"
+        wait_for(lambda: out1.exists() and hashlib.sha256(out1.read_bytes()).hexdigest() == expected_sha,
+                 timeout=15.0, desc="HTTP segmented default-dir download")
+        assert len(range_hits) >= 2, f"Expected multi-range segmented requests, got {range_hits}"
+
+        # 2b: Explicit --location and --filename
+        custom_loc = work / "custom_loc"
+        custom_loc.mkdir(parents=True, exist_ok=True)
+        run_cli(["add", f"http://127.0.0.1:{port}/bigfile.bin", "--location", str(custom_loc), "--filename", "renamed.dat"], env, work)
+        out2 = custom_loc / "bigfile.bin" / "renamed.dat"
+        wait_for(lambda: out2.exists() and hashlib.sha256(out2.read_bytes()).hexdigest() == expected_sha,
+                 timeout=15.0, desc="HTTP segmented custom location & filename")
+
+        # Wait for daemon auto-exit
+        wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=8.0, desc="auto-exit after HTTP downloads")
+        print(f"[PASS] E2E 2: HTTP segmented download ({len(range_hits)} range reqs) & directory/filename rules")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_3_pause_resume_and_info_cache(home: Path, work: Path):
+    env = make_env(home)
+    payload = os.urandom(2 * 1024 * 1024 + 777)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    port = free_port()
+    srv = RangeHTTPServer(("127.0.0.1", port), make_range_handler({"/slow.bin": payload}, throttle_delay=0.04))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{port}/slow.bin"
+        # First info -> live, second info -> cached
+        r1 = json.loads(run_cli(["info", url, "--json"], env, work).stdout)
+        assert len(r1) == 1 and r1[0]["cache_hit"] is False and r1[0]["content_length"] == len(payload)
+        r2 = json.loads(run_cli(["info", url, "--json"], env, work).stdout)
+        assert r2[0]["cache_hit"] is True
+
+        dl_dir = work / "pause_dl"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        add_res = json.loads(run_cli(["add", url, "--location", str(dl_dir), "--json"], env, work).stdout)
+        tid = add_res["created_ids"][0]
+        time.sleep(0.4)
+
+        run_cli(["pause", str(tid)], env, work)
+        tasks_j = json.loads(run_cli(["tasks", "--json"], env, work).stdout)
+        tmap = {x["id"]: x for x in tasks_j["tasks"]}
+        assert tmap[tid]["status"] == "paused", f"Expected paused, got {tmap[tid]}"
+
+        run_cli(["resume", str(tid)], env, work)
+        out_f = dl_dir / "slow.bin" / "slow.bin"
+        wait_for(lambda: (
+            json.loads(run_cli(["tasks", "--json"], env, work).stdout)["tasks"]
+        ) and any(x["id"] == tid and x["status"] == "completed" for x in json.loads(run_cli(["tasks", "--json"], env, work).stdout)["tasks"]),
+                 timeout=20.0, desc="resumed download completion")
+        assert hashlib.sha256(out_f.read_bytes()).hexdigest() == expected_sha
+        wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=8.0, desc="auto-exit after resume")
+        print("[PASS] E2E 3: pause/resume & info aggressive caching")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_4_hls_aes128_and_dash(home: Path, work: Path):
+    env = make_env(home)
+    media_src = work / "stream_src"
+    media_src.mkdir(parents=True, exist_ok=True)
+    src_mp4 = media_src / "src.mp4"
+
+    # Generate tiny valid H.264/AAC clip using ffmpeg
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc=duration=3:size=160x120:rate=15",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-shortest", str(src_mp4),
+    ], check=True)
+
+    # HLS AES-128-CBC segments
+    hls_dir = media_src / "hls"
+    hls_dir.mkdir(exist_ok=True)
+    key_bytes = os.urandom(16)
+    key_file = hls_dir / "enc.key"
+    key_file.write_bytes(key_bytes)
+    key_info = media_src / "keyinfo.txt"
+
+    port = free_port()
+    key_info.write_text(f"http://127.0.0.1:{port}/hls/enc.key\n{key_file}\n")
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(src_mp4), "-c", "copy",
+        "-hls_time", "1", "-hls_playlist_type", "vod",
+        "-hls_key_info_file", str(key_info),
+        "-hls_segment_filename", str(hls_dir / "seg%d.ts"),
+        str(hls_dir / "playlist.m3u8"),
+    ], check=True)
+
+    # DASH MPD
+    dash_dir = media_src / "dash"
+    dash_dir.mkdir(exist_ok=True)
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(src_mp4), "-c", "copy",
+        "-f", "dash", "-seg_duration", "1",
+        str(dash_dir / "manifest.mpd"),
+    ], check=True)
+
+    files_map: dict[str, bytes] = {}
+    for p in hls_dir.iterdir():
+        files_map[f"/hls/{p.name}"] = p.read_bytes()
+    for p in dash_dir.iterdir():
+        files_map[f"/dash/{p.name}"] = p.read_bytes()
+
+    srv = RangeHTTPServer(("127.0.0.1", port), make_range_handler(files_map))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        out_dir = work / "stream_dl"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        run_cli(["add", f"http://127.0.0.1:{port}/hls/playlist.m3u8", "--location", str(out_dir), "--filename", "hls_out.mp4"], env, work)
+        run_cli(["add", f"http://127.0.0.1:{port}/dash/manifest.mpd", "--location", str(out_dir), "--filename", "dash_out.mp4"], env, work)
+
+        hls_out = out_dir / "playlist.m3u8" / "hls_out.mp4"
+        dash_out = out_dir / "manifest.mpd" / "dash_out.mp4"
+
+        wait_for(lambda: hls_out.exists() and dash_out.exists() and not (home / "run" / "daemon.sock").exists(),
+                 timeout=25.0, desc="HLS + DASH remuxed downloads and auto-exit")
+
+        for mp4 in (hls_out, dash_out):
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(mp4)],
+                capture_output=True, text=True, check=True,
+            )
+            streams = json.loads(probe.stdout)["streams"]
+            types = {s["codec_type"] for s in streams}
+            assert "video" in types and "audio" in types, f"Invalid streams in {mp4}: {streams}"
+
+        print("[PASS] E2E 4: HLS AES-128 & DASH MPD parallel download + ffmpeg remux")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_5_bittorrent_v1_v2_hybrid_and_selective(home: Path, work: Path):
+    import libtorrent as lt
+
+    env = make_env(home)
+    seed_root = work / "bt_seed"
+    torrent_dir = work / "bt_torrents"
+    dl_dir = work / "bt_dl"
+    seed_root.mkdir(parents=True, exist_ok=True)
+    torrent_dir.mkdir(parents=True, exist_ok=True)
+    dl_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create a multi-file payload
+    pack_dir = seed_root / "PackBundle"
+    pack_dir.mkdir(exist_ok=True)
+    f0 = pack_dir / "keep.bin"
+    f1 = pack_dir / "skip.bin"
+    d0 = os.urandom(128 * 1024)
+    d1 = os.urandom(128 * 1024)
+    f0.write_bytes(d0)
+    f1.write_bytes(d1)
+    sha0 = hashlib.sha256(d0).hexdigest()
+
+    def make_torrent(fname: str, flags) -> Path:
+        fs = lt.file_storage()
+        lt.add_files(fs, str(pack_dir))
+        ct = lt.create_torrent(fs, piece_size=16384, flags=flags)
+        lt.set_piece_hashes(ct, str(seed_root))
+        tpath = torrent_dir / fname
+        tpath.write_bytes(lt.bencode(ct.generate()))
+        return tpath
+
+    t_v1 = make_torrent("test_v1.torrent", lt.create_torrent.v1_only)
+    t_v2 = make_torrent("test_v2.torrent", lt.create_torrent.v2_only)
+    t_hyb = make_torrent("test_hybrid.torrent", 0)
+
+    # Probe v1, v2, hybrid via `flowingside info`
+    for tp, expected_ver in [(t_v1, "v1"), (t_v2, "v2"), (t_hyb, "hybrid")]:
+        info = json.loads(run_cli(["info", str(tp), "--json"], env, work).stdout)[0]
+        assert info["version"] == expected_ver, f"Expected {expected_ver}, got {info}"
+        assert len(info["files"]) == 2
+
+    # Start loopback Python libtorrent seeder for the hybrid torrent
+    seeder_port = free_port()
+    sp = lt.session_params()
+    sp.settings["listen_interfaces"] = f"127.0.0.1:{seeder_port}"
+    sp.settings["enable_dht"] = False
+    sp.settings["enable_lsd"] = False
+    sp.settings["enable_upnp"] = False
+    sp.settings["enable_natpmp"] = False
+    sp.settings["allow_multiple_connections_per_ip"] = True
+    seeder = lt.session(sp)
+
+    ti = lt.torrent_info(str(t_hyb))
+    atp = lt.add_torrent_params()
+    atp.ti = ti
+    atp.save_path = str(seed_root)
+    atp.flags |= lt.torrent_flags.seed_mode
+    seeder.add_torrent(atp)
+
+    # Pre-seed discovered_peers in cache or connect via magnet peer hint?
+    # Note: Magnet x.pe= or discovered_peers! Let's insert loopback peer into discovered_peers via magnet x.pe or pre-run!
+    # Better: use magnet with &x.pe=127.0.0.1:<port> OR test .torrent + pre-cached peer!
+    ih_v2 = str(ti.info_hashes().v2)
+    # Run `flowingside info` on t_hyb already populated torrent_meta_cache; let's also add peer into discovered_peers
+    import sqlite3
+    conn = sqlite3.connect(str(home / "cache" / "cache.db"))
+    conn.execute(
+        "INSERT OR REPLACE INTO discovered_peers(info_hash, ip, port, source, last_seen) VALUES(?, '127.0.0.1', ?, 'test', ?)",
+        (ih_v2, seeder_port, int(time.time())),
+    )
+    conn.commit()
+    conn.close()
+
+    add_res = json.loads(run_cli([
+        "add", str(t_hyb), "--location", str(dl_dir), "--files", "keep.bin", "--json"
+    ], env, work).stdout)
+    tid = add_res["created_ids"][0]
+
+    dl_keep = dl_dir / "PackBundle" / "keep.bin"
+    dl_skip = dl_dir / "PackBundle" / "skip.bin"
+    wait_for(lambda: dl_keep.exists() and hashlib.sha256(dl_keep.read_bytes()).hexdigest() == sha0,
+             timeout=25.0, desc="BitTorrent hybrid selective file download")
+
+    assert not dl_skip.exists() or dl_skip.stat().st_size == 0, "Unselected skip.bin should not be downloaded"
+    wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=12.0, desc="auto-exit after torrent finish")
+    del seeder
+    print("[PASS] E2E 5: BitTorrent v1/v2/hybrid info + loopback selective download")
+
+
+def test_6_tasks_edit_schedule_shutdown_remote_autodl(home: Path, work: Path):
+    env = make_env(home)
+    cfg_dir = home / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    watch_in = work / "watch_in"
+    watch_out = work / "watch_out"
+    rss_out = work / "rss_out"
+    watch_in.mkdir(parents=True, exist_ok=True)
+    watch_out.mkdir(parents=True, exist_ok=True)
+    rss_out.mkdir(parents=True, exist_ok=True)
+
+    payload = b"AUTO_DOWNLOAD_PAYLOAD_" * 512
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    http_port = free_port()
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Test Feed</title>
+    <item>
+      <title>Cool Release 1080p</title>
+      <guid>item-1</guid>
+      <enclosure url="http://127.0.0.1:{http_port}/auto.bin" type="application/octet-stream"/>
+    </item>
+    <item>
+      <title>Ignored 480p</title>
+      <guid>item-2</guid>
+      <enclosure url="http://127.0.0.1:{http_port}/ignored.bin" type="application/octet-stream"/>
+    </item>
+  </channel>
+</rss>""".encode()
+
+    srv = RangeHTTPServer(
+        ("127.0.0.1", http_port),
+        make_range_handler({"/feed.xml": rss_xml, "/auto.bin": payload, "/ignored.bin": b"nope"}),
+    )
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    api_port = free_port()
+    (cfg_dir / "config.toml").write_text(f"""
+[shutdown]
+command = "echo dry-run-shutdown"
+
+[remote]
+enabled = true
+bind = "127.0.0.1"
+port = {api_port}
+username = "u"
+password = "p"
+token = "secret-token-xyz"
+
+[auto_download]
+enabled = true
+poll_interval_seconds = 60
+
+[[auto_download.watch_dir]]
+input = "{watch_in}"
+output = "{watch_out}"
+
+[[auto_download.rss_feed]]
+url = "http://127.0.0.1:{http_port}/feed.xml"
+output = "{rss_out}"
+filter = "1080p"
+""")
+
+    try:
+        # Drop a .torrent in watch_in using python libtorrent
+        import libtorrent as lt
+        w_src = work / "watch_payload"
+        w_src.mkdir(exist_ok=True)
+        (w_src / "hello.txt").write_text("hi")
+        fs = lt.file_storage()
+        lt.add_files(fs, str(w_src / "hello.txt"))
+        ct = lt.create_torrent(fs)
+        lt.set_piece_hashes(ct, str(w_src))
+        (watch_in / "auto_watch.torrent").write_bytes(lt.bencode(ct.generate()))
+
+        run_cli(["start"], env, work)
+
+        # Verify RSS downloaded 1080p item and ignored 480p item
+        rss_file = rss_out / "auto.bin" / "auto.bin"
+        wait_for(lambda: rss_file.exists() and hashlib.sha256(rss_file.read_bytes()).hexdigest() == expected_sha,
+                 timeout=15.0, desc="RSS auto-download")
+        assert not (rss_out / "ignored.bin").exists()
+
+        # Verify watch_dir queued torrent task
+        tasks_now = json.loads(run_cli(["tasks", "--json"], env, work).stdout)["tasks"]
+        assert any("auto_watch" in x["name"] for x in tasks_now), f"watch_dir task missing: {tasks_now}"
+
+        # Remote API auth checks: 401 without auth, 200 with Bearer & Basic
+        req_unauth = urllib.request.Request(f"http://127.0.0.1:{api_port}/api/v1/status")
+        try:
+            urllib.request.urlopen(req_unauth, timeout=5)
+            raise AssertionError("Expected 401 Unauthorized")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+
+        req_bearer = urllib.request.Request(
+            f"http://127.0.0.1:{api_port}/api/v1/tasks",
+            headers={"Authorization": "Bearer secret-token-xyz"},
+        )
+        with urllib.request.urlopen(req_bearer, timeout=5) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode())
+            assert data["ok"] is True
+
+        b64 = base64.b64encode(b"u:p").decode()
+        req_basic = urllib.request.Request(
+            f"http://127.0.0.1:{api_port}/api/v1/status",
+            headers={"Authorization": f"Basic {b64}"},
+        )
+        with urllib.request.urlopen(req_basic, timeout=5) as resp:
+            assert resp.status == 200
+            st = json.loads(resp.read().decode())
+            assert st["remote_api"]["enabled"] is True
+
+        # Add scheduled tasks + shutdown task, verify sorting, edit, remove, stop
+        r_sched = json.loads(run_cli([
+            "add", f"http://127.0.0.1:{http_port}/auto.bin", "--schedule", "1h", "--shutdown", "2h", "--json"
+        ], env, work).stdout)
+        dl_id, sd_id = r_sched["created_ids"][0], r_sched["created_ids"][1]
+
+        run_cli(["edit", str(dl_id), "--schedule", "30m"], env, work)
+        tasks_sorted = json.loads(run_cli(["tasks", "--json"], env, work).stdout)["tasks"]
+        idx_dl = next(i for i, x in enumerate(tasks_sorted) if x["id"] == dl_id)
+        idx_sd = next(i for i, x in enumerate(tasks_sorted) if x["id"] == sd_id)
+        assert idx_dl < idx_sd, f"Expected 30m scheduled task before 2h shutdown task: {tasks_sorted}"
+
+        run_cli(["remove", str(dl_id), str(sd_id)], env, work)
+        run_cli(["stop"], env, work)
+        wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=8.0, desc="stop terminates daemon")
+        print("[PASS] E2E 6: remote API auth, watch_dir, RSS auto-download, schedule/shutdown/edit/remove/stop")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def main():
+    if not BIN.exists():
+        print(f"Missing binary: {BIN}", file=sys.stderr)
+        return 1
+    if TEST_ROOT.exists():
+        shutil.rmtree(TEST_ROOT)
+    TEST_ROOT.mkdir(parents=True, exist_ok=True)
+
+    suites = [
+        ("suite1", test_1_start_and_auto_exit),
+        ("suite2", test_2_http_segmented_and_dir_rules),
+        ("suite3", test_3_pause_resume_and_info_cache),
+        ("suite4", test_4_hls_aes128_and_dash),
+        ("suite5", test_5_bittorrent_v1_v2_hybrid_and_selective),
+        ("suite6", test_6_tasks_edit_schedule_shutdown_remote_autodl),
+    ]
+    for name, fn in suites:
+        home = TEST_ROOT / f"{name}_home"
+        work = TEST_ROOT / f"{name}_work"
+        home.mkdir(parents=True, exist_ok=True)
+        work.mkdir(parents=True, exist_ok=True)
+        fn(home, work)
+
+    print("\nALL E2E TESTS PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

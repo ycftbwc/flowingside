@@ -1,0 +1,9 @@
+build/
+*.o
+*.d
+.cache/
+*.db
+*.db-wal
+*.db-shm
+test_artifacts/
+.keenable/

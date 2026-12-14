@@ -1,0 +1,1057 @@
+#include "torrent_engine.hpp"
+#include "common.hpp"
+
+#include <arpa/inet.h>
+#include <curl/curl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <libtorrent/add_torrent_params.hpp>
+#include <libtorrent/alert_types.hpp>
+#include <libtorrent/announce_entry.hpp>
+#include <libtorrent/bdecode.hpp>
+#include <libtorrent/bencode.hpp>
+#include <libtorrent/download_priority.hpp>
+#include <libtorrent/info_hash.hpp>
+#include <libtorrent/load_torrent.hpp>
+#include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/mmap_disk_io.hpp>
+#include <libtorrent/peer_info.hpp>
+#include <libtorrent/pread_disk_io.hpp>
+#include <libtorrent/read_resume_data.hpp>
+#include <libtorrent/session.hpp>
+#include <libtorrent/session_params.hpp>
+#include <libtorrent/settings_pack.hpp>
+#include <libtorrent/torrent_flags.hpp>
+#include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_info.hpp>
+#include <libtorrent/torrent_status.hpp>
+#include <libtorrent/write_resume_data.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <thread>
+#include <unordered_map>
+
+namespace fs_app {
+
+namespace {
+
+bool is_port_free_tcp_udp(int port) {
+    auto try_bind = [port](int type) {
+        int fd = ::socket(AF_INET, type, 0);
+        if (fd < 0) return false;
+        int opt = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        bool ok = (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        ::close(fd);
+        return ok;
+    };
+    return try_bind(SOCK_STREAM) && try_bind(SOCK_DGRAM);
+}
+
+int choose_listen_port(CacheDB& db) {
+    if (auto kv = db.get_kv("listen_port"); kv && kv->size() == sizeof(int32_t)) {
+        int32_t saved = 0;
+        std::memcpy(&saved, kv->data(), sizeof(saved));
+        if (saved >= 1024 && saved <= 65535 && is_port_free_tcp_udp(saved)) {
+            return saved;
+        }
+    }
+    std::random_device rd;
+    std::mt19937 rng(rd());
+    std::uniform_int_distribution<int> dist(49152, 65000);
+    for (int i = 0; i < 64; ++i) {
+        int candidate = dist(rng);
+        if (is_port_free_tcp_udp(candidate)) {
+            int32_t p32 = candidate;
+            std::vector<uint8_t> raw(sizeof(p32));
+            std::memcpy(raw.data(), &p32, sizeof(p32));
+            db.set_kv("listen_port", raw);
+            return candidate;
+        }
+    }
+    return 51413;
+}
+
+template <typename Hash>
+std::string hash_to_hex(const Hash& h) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(h.size() * 2);
+    for (unsigned char b : h) {
+        out.push_back(hex[(b >> 4) & 0xF]);
+        out.push_back(hex[b & 0xF]);
+    }
+    return out;
+}
+
+std::string primary_hash_hex(const lt::info_hash_t& ih) {
+    if (ih.has_v2()) return hash_to_hex(ih.v2);
+    if (ih.has_v1()) return hash_to_hex(ih.v1);
+    return "";
+}
+
+std::string torrent_version_str(const lt::info_hash_t& ih) {
+    if (ih.has_v1() && ih.has_v2()) return "hybrid";
+    if (ih.has_v2()) return "v2";
+    if (ih.has_v1()) return "v1";
+    return "unknown";
+}
+
+size_t curl_vec_write(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* buf = static_cast<std::vector<char>*>(userdata);
+    size_t n = size * nmemb;
+    if (buf->size() + n > 64 * 1024 * 1024) return 0;
+    buf->insert(buf->end(), ptr, ptr + n);
+    return n;
+}
+
+bool download_torrent_url(const std::string& url, std::vector<char>& out, std::string& err) {
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        err = "curl_easy_init failed";
+        return false;
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 20000L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "flowingside/1.0");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_vec_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(curl);
+    if (rc != CURLE_OK) {
+        err = curl_easy_strerror(rc);
+        return false;
+    }
+    if (code < 200 || code >= 300) {
+        err = "HTTP status " + std::to_string(code);
+        return false;
+    }
+    return !out.empty();
+}
+
+TorrentMetaRecord build_meta_record(const lt::torrent_info& ti, const std::string& source_key,
+                                    const std::vector<uint8_t>& raw_torrent) {
+    TorrentMetaRecord r;
+    const auto& ih = ti.info_hashes();
+    if (ih.has_v1()) r.info_hash_v1 = hash_to_hex(ih.v1);
+    if (ih.has_v2()) r.info_hash_v2 = hash_to_hex(ih.v2);
+    r.source_key = source_key;
+    r.name = ti.name();
+    r.version = torrent_version_str(ih);
+    r.total_size = static_cast<uint64_t>(ti.total_size());
+    r.piece_length = ti.piece_length();
+    r.num_pieces = ti.num_pieces();
+    r.is_private = ti.priv();
+    r.magnet_uri = lt::make_magnet_uri(ti);
+    r.raw_torrent = raw_torrent;
+    r.updated_at = now_unix();
+
+    Json files = Json::array();
+    const auto& fs = ti.files();
+    for (int i = 0; i < fs.num_files(); ++i) {
+        lt::file_index_t idx(i);
+        if (fs.pad_file_at(idx)) continue;
+        Json fj = Json::object();
+        fj["index"] = i;
+        fj["path"] = fs.file_path(idx);
+        fj["size"] = static_cast<int64_t>(fs.file_size(idx));
+        files.push_back(std::move(fj));
+    }
+    r.files_json = files.dump();
+
+    Json trks = Json::array();
+    for (const auto& ae : ti.trackers()) {
+        Json tj = Json::object();
+        tj["url"] = ae.url;
+        tj["tier"] = static_cast<int>(ae.tier);
+        trks.push_back(std::move(tj));
+    }
+    r.trackers_json = trks.dump();
+
+    Json ws = Json::array();
+    for (const auto& w : ti.web_seeds()) {
+        ws.push_back(w.url);
+    }
+    r.web_seeds_json = ws.dump();
+    return r;
+}
+
+Json meta_record_to_json(const TorrentMetaRecord& r, const std::vector<PeerRecord>& peers) {
+    Json j = Json::object();
+    j["kind"] = "torrent";
+    j["info_hash_v1"] = r.info_hash_v1;
+    j["info_hash_v2"] = r.info_hash_v2;
+    j["version"] = r.version;
+    j["name"] = r.name;
+    j["total_size"] = static_cast<int64_t>(r.total_size);
+    j["piece_length"] = r.piece_length;
+    j["num_pieces"] = r.num_pieces;
+    j["is_private"] = r.is_private;
+    j["magnet_uri"] = r.magnet_uri;
+    j["cached_at"] = r.updated_at;
+    try { j["files"] = Json::parse(r.files_json); } catch (...) { j["files"] = Json::array(); }
+    try { j["trackers"] = Json::parse(r.trackers_json); } catch (...) { j["trackers"] = Json::array(); }
+    try { j["web_seeds"] = Json::parse(r.web_seeds_json); } catch (...) { j["web_seeds"] = Json::array(); }
+    Json pj = Json::array();
+    for (const auto& p : peers) {
+        Json o = Json::object();
+        o["ip"] = p.ip;
+        o["port"] = p.port;
+        o["source"] = p.source;
+        o["avg_speed_bps"] = p.avg_speed_bps;
+        pj.push_back(std::move(o));
+    }
+    j["cached_peers"] = std::move(pj);
+    return j;
+}
+
+std::vector<uint8_t> serialize_torrent_from_handle(const lt::torrent_handle& h) {
+    auto tf = h.torrent_file();
+    if (!tf) return {};
+    lt::add_torrent_params atp;
+    atp.ti = std::const_pointer_cast<lt::torrent_info>(tf);
+    try {
+        auto buf = lt::write_torrent_file_buf(atp, {});
+        return std::vector<uint8_t>(buf.begin(), buf.end());
+    } catch (...) {
+        return {};
+    }
+}
+
+void apply_selection_to_handle(const lt::torrent_handle& h, const std::string& spec) {
+    auto tf = h.torrent_file();
+    if (!tf) return;
+    const auto& fs = tf->files();
+    int n = fs.num_files();
+    if (n <= 0) return;
+
+    std::vector<std::string> paths;
+    paths.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        paths.push_back(fs.file_path(lt::file_index_t(i)));
+    }
+    auto sel = parse_file_selection(spec, paths);
+    std::vector<lt::download_priority_t> prios(n, lt::dont_download);
+    for (int i = 0; i < n; ++i) {
+        if (fs.pad_file_at(lt::file_index_t(i))) {
+            prios[i] = lt::dont_download;
+        } else if (sel[i]) {
+            prios[i] = lt::default_priority;
+        }
+    }
+    h.prioritize_files(prios);
+}
+
+}  // namespace
+
+struct TorrentEngine::Impl {
+    struct ActiveTorrent {
+        int64_t task_id = 0;
+        lt::torrent_handle handle;
+        std::string selected_files;
+        std::string location_base;
+        std::string info_hash;
+        bool single_file_dir_adjusted = false;
+        bool completion_reported = false;
+    };
+
+    struct ProbeWaiter {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        TorrentMetaRecord meta;
+    };
+
+    CacheDB& db;
+    TrackerManager& trackers;
+    ProgressCallback cb;
+
+    std::unique_ptr<lt::session> session;
+    int listen_port = 0;
+    std::string disk_backend_name = "pread";
+    bool dht_enabled = true;
+    int mapped_port_tcp = 0;
+    int mapped_port_udp = 0;
+
+    std::atomic<bool> running{false};
+    std::thread alert_thread;
+    std::mutex mu;
+    std::unordered_map<lt::torrent_handle, ActiveTorrent> by_handle;
+    std::unordered_map<int64_t, lt::torrent_handle> by_task_id;
+    std::unordered_map<lt::torrent_handle, std::shared_ptr<ProbeWaiter>> probe_waiters;
+
+    Impl(CacheDB& d, TrackerManager& tm, ProgressCallback c)
+        : db(d), trackers(tm), cb(std::move(c)) {}
+
+    void alert_loop();
+    void handle_alert(lt::alert* a);
+    void inject_trackers_and_peers(const lt::torrent_handle& h, const std::string& ih_hex, bool is_private);
+};
+
+void TorrentEngine::Impl::inject_trackers_and_peers(const lt::torrent_handle& h,
+                                                    const std::string& ih_hex, bool is_private) {
+    if (!is_private) {
+        auto best = trackers.get_best_trackers(60);
+        int tier = 10;
+        for (const auto& u : best) {
+            lt::announce_entry ae(u);
+            ae.tier = static_cast<uint8_t>(std::min(tier, 250));
+            h.add_tracker(ae);
+        }
+    }
+    if (!ih_hex.empty()) {
+        auto peers = db.get_peers_for_hash(ih_hex, 64);
+        for (const auto& p : peers) {
+            lt::error_code ec;
+            auto addr = lt::make_address(p.ip, ec);
+            if (!ec && p.port > 0 && p.port <= 65535) {
+                h.connect_peer(lt::tcp::endpoint(addr, static_cast<uint16_t>(p.port)));
+            }
+        }
+    }
+}
+
+void TorrentEngine::Impl::handle_alert(lt::alert* a) {
+    if (auto* mra = lt::alert_cast<lt::metadata_received_alert>(a)) {
+        lt::torrent_handle h = mra->handle;
+        auto tf = h.torrent_file();
+        if (!tf) return;
+
+        auto raw = serialize_torrent_from_handle(h);
+        auto meta = build_meta_record(*tf, "", raw);
+        db.upsert_torrent_meta(meta);
+
+        std::shared_ptr<ProbeWaiter> waiter;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (auto wit = probe_waiters.find(h); wit != probe_waiters.end()) {
+                waiter = wit->second;
+            }
+            if (auto it = by_handle.find(h); it != by_handle.end()) {
+                it->second.info_hash = primary_hash_hex(tf->info_hashes());
+                if (!it->second.selected_files.empty()) {
+                    apply_selection_to_handle(h, it->second.selected_files);
+                }
+                if (tf->num_files() == 1 && !it->second.single_file_dir_adjusted &&
+                    !it->second.location_base.empty()) {
+                    std::filesystem::path target =
+                        std::filesystem::path(it->second.location_base) / sanitize_name(tf->name());
+                    std::error_code ec;
+                    std::filesystem::create_directories(target, ec);
+                    h.move_storage(target.string());
+                    it->second.single_file_dir_adjusted = true;
+                }
+            }
+        }
+        if (waiter) {
+            std::lock_guard<std::mutex> wlk(waiter->mu);
+            waiter->meta = meta;
+            waiter->done = true;
+            waiter->cv.notify_all();
+        }
+        return;
+    }
+
+    if (auto* tra = lt::alert_cast<lt::tracker_reply_alert>(a)) {
+        trackers.record_success(tra->tracker_url(), 50, tra->num_peers);
+        return;
+    }
+
+    if (auto* tea = lt::alert_cast<lt::tracker_error_alert>(a)) {
+        trackers.record_failure(tea->tracker_url());
+        return;
+    }
+
+    if (auto* pma = lt::alert_cast<lt::portmap_alert>(a)) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (pma->map_protocol == lt::portmap_protocol::tcp) mapped_port_tcp = pma->external_port;
+        else mapped_port_udp = pma->external_port;
+        return;
+    }
+
+    if (auto* sra = lt::alert_cast<lt::save_resume_data_alert>(a)) {
+        auto buf = lt::write_resume_data_buf(sra->params);
+        std::vector<uint8_t> raw(buf.begin(), buf.end());
+        std::string ih = primary_hash_hex(sra->params.info_hashes);
+        if (!ih.empty() && !raw.empty()) {
+            db.update_torrent_resume_data(ih, raw);
+        }
+        return;
+    }
+
+    if (auto* tfa = lt::alert_cast<lt::torrent_finished_alert>(a)) {
+        lt::torrent_handle h = tfa->handle;
+        if (h.is_valid()) {
+            h.save_resume_data(lt::torrent_handle::save_info_dict);
+            // Stop seeding automatically once download finishes (per CLI download manager lifecycle)
+            h.pause();
+        }
+        ActiveTorrent copy;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (auto it = by_handle.find(h); it != by_handle.end() && !it->second.completion_reported) {
+                it->second.completion_reported = true;
+                copy = it->second;
+                found = true;
+            }
+        }
+        if (found && cb) {
+            lt::torrent_status st = h.status();
+            TorrentStatusUpdate upd;
+            upd.task_id = copy.task_id;
+            upd.name = st.name;
+            upd.status = "completed";
+            upd.total_bytes = static_cast<uint64_t>(std::max<int64_t>(0, st.total_wanted));
+            upd.downloaded_bytes = static_cast<uint64_t>(std::max<int64_t>(0, st.total_wanted_done));
+            upd.uploaded_bytes = static_cast<uint64_t>(std::max<int64_t>(0, st.all_time_upload));
+            upd.speed_bps = 0.0;
+            upd.eta_seconds = 0;
+            upd.info_hash = copy.info_hash;
+            cb(upd);
+        }
+        return;
+    }
+
+    if (auto* erra = lt::alert_cast<lt::torrent_error_alert>(a)) {
+        ActiveTorrent copy;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (auto it = by_handle.find(erra->handle); it != by_handle.end()) {
+                copy = it->second;
+                found = true;
+            }
+        }
+        if (found && cb) {
+            TorrentStatusUpdate upd;
+            upd.task_id = copy.task_id;
+            upd.status = "failed";
+            upd.error_msg = erra->error.message();
+            cb(upd);
+        }
+        return;
+    }
+
+    if (auto* sua = lt::alert_cast<lt::state_update_alert>(a)) {
+        for (const auto& st : sua->status) {
+            ActiveTorrent copy;
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (auto it = by_handle.find(st.handle); it != by_handle.end()) {
+                    if (it->second.info_hash.empty()) {
+                        it->second.info_hash = primary_hash_hex(st.info_hashes);
+                    }
+                    copy = it->second;
+                    found = true;
+                }
+            }
+            if (!found) continue;
+
+            // Harvest active peers into discovered_peers cache
+            if (st.num_peers > 0 && st.handle.is_valid()) {
+                std::vector<lt::peer_info> peers;
+                st.handle.get_peer_info(peers);
+                int harvested = 0;
+                for (const auto& pi : peers) {
+                    if (harvested >= 16) break;
+                    if (pi.down_speed > 4096 || (pi.flags & lt::peer_info::interesting)) {
+                        PeerRecord pr;
+                        pr.info_hash = copy.info_hash;
+                        pr.ip = pi.ip.address().to_string();
+                        pr.port = pi.ip.port();
+                        pr.client = pi.client;
+                        pr.avg_speed_bps = static_cast<double>(pi.down_speed);
+                        pr.success_count = 1;
+                        pr.last_seen = now_unix();
+                        db.upsert_peer(pr);
+                        ++harvested;
+                    }
+                }
+            }
+
+            if (copy.completion_reported) continue;
+            if (!cb) continue;
+
+            TorrentStatusUpdate upd;
+            upd.task_id = copy.task_id;
+            upd.name = st.name;
+            bool is_paused = static_cast<bool>(st.flags & lt::torrent_flags::paused);
+            if (st.errc) {
+                upd.status = "failed";
+                upd.error_msg = st.errc.message();
+            } else if (st.is_seeding || (st.total_wanted > 0 && st.total_wanted_done >= st.total_wanted &&
+                                       st.state == lt::torrent_status::seeding)) {
+                upd.status = "completed";
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (auto it = by_handle.find(st.handle); it != by_handle.end()) {
+                        it->second.completion_reported = true;
+                    }
+                }
+                st.handle.pause();
+            } else if (is_paused) {
+                upd.status = "paused";
+            } else {
+                upd.status = "downloading";
+            }
+            upd.total_bytes = static_cast<uint64_t>(std::max<int64_t>(0, st.total_wanted));
+            upd.downloaded_bytes = static_cast<uint64_t>(std::max<int64_t>(0, st.total_wanted_done));
+            upd.uploaded_bytes = static_cast<uint64_t>(std::max<int64_t>(0, st.all_time_upload));
+            upd.speed_bps = static_cast<double>(st.download_payload_rate);
+            if (upd.status == "completed") {
+                upd.eta_seconds = 0;
+            } else if (upd.speed_bps > 1.0 && upd.total_bytes > upd.downloaded_bytes) {
+                upd.eta_seconds = static_cast<int64_t>((upd.total_bytes - upd.downloaded_bytes) / upd.speed_bps);
+            } else {
+                upd.eta_seconds = -1;
+            }
+            upd.peers = st.num_peers;
+            upd.seeds = st.num_seeds;
+            upd.info_hash = copy.info_hash;
+            cb(upd);
+        }
+    }
+}
+
+void TorrentEngine::Impl::alert_loop() {
+    auto last_poll = std::chrono::steady_clock::now();
+    auto last_resume = std::chrono::steady_clock::now();
+    while (running.load()) {
+        session->wait_for_alert(std::chrono::milliseconds(250));
+        std::vector<lt::alert*> alerts;
+        session->pop_alerts(&alerts);
+        for (lt::alert* a : alerts) {
+            handle_alert(a);
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_poll >= std::chrono::milliseconds(500)) {
+            session->post_torrent_updates();
+            last_poll = now;
+        }
+        if (now - last_resume >= std::chrono::seconds(20)) {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto& [h, info] : by_handle) {
+                if (h.is_valid() && h.need_save_resume_data()) {
+                    h.save_resume_data(lt::torrent_handle::save_info_dict);
+                }
+            }
+            last_resume = now;
+        }
+    }
+}
+
+TorrentEngine::TorrentEngine(CacheDB& db, TrackerManager& trackers, ProgressCallback cb)
+    : impl_(std::make_unique<Impl>(db, trackers, std::move(cb))) {}
+
+TorrentEngine::~TorrentEngine() {
+    shutdown();
+}
+
+bool TorrentEngine::start(const std::filesystem::path& probe_storage_path) {
+    if (impl_->session) return true;
+
+    lt::session_params params;
+    if (auto saved = impl_->db.get_kv("dht_session_params"); saved && !saved->empty()) {
+        try {
+            lt::span<const char> sp(reinterpret_cast<const char*>(saved->data()), saved->size());
+            params = lt::read_session_params(sp);
+        } catch (...) {
+            params = lt::session_params();
+        }
+    }
+
+    bool rotational = detect_storage_is_rotational(probe_storage_path);
+    uint64_t ram = total_ram_bytes();
+    if (rotational || ram < 6ULL * 1024 * 1024 * 1024) {
+        params.disk_io_constructor = lt::pread_disk_io_constructor;
+        impl_->disk_backend_name = "pread";
+    } else {
+        params.disk_io_constructor = lt::mmap_disk_io_constructor;
+        impl_->disk_backend_name = "mmap";
+    }
+
+    impl_->listen_port = choose_listen_port(impl_->db);
+    std::string ifaces = "0.0.0.0:" + std::to_string(impl_->listen_port) +
+                         ",[::]:" + std::to_string(impl_->listen_port);
+
+    auto& sp = params.settings;
+    sp.set_str(lt::settings_pack::user_agent, "flowingside/1.0 libtorrent/" LIBTORRENT_VERSION);
+    sp.set_str(lt::settings_pack::listen_interfaces, ifaces);
+    sp.set_str(lt::settings_pack::dht_bootstrap_nodes,
+               "router.bittorrent.com:6881,dht.transmissionbt.com:6881,"
+               "router.utorrent.com:6881,dht.aelitis.com:6881");
+    sp.set_str(lt::settings_pack::webtorrent_stun_server, "stun.l.google.com:19302");
+
+    // Discovery & NAT traversal
+    sp.set_bool(lt::settings_pack::enable_dht, true);
+    sp.set_bool(lt::settings_pack::dht_aggressive_lookups, true);
+    sp.set_bool(lt::settings_pack::dht_extended_routing_table, true);
+    sp.set_int(lt::settings_pack::dht_search_branching, 8);
+    sp.set_int(lt::settings_pack::dht_max_peers_reply, 100);
+    sp.set_int(lt::settings_pack::dht_announce_interval, 300);
+    sp.set_bool(lt::settings_pack::enable_lsd, true);
+    sp.set_int(lt::settings_pack::max_pex_peers, 200);
+    sp.set_bool(lt::settings_pack::enable_upnp, true);
+    sp.set_bool(lt::settings_pack::enable_natpmp, true);
+    sp.set_bool(lt::settings_pack::upnp_ignore_nonrouters, true);
+
+    // Transports: TCP + uTP + WebTorrent
+    sp.set_bool(lt::settings_pack::enable_outgoing_tcp, true);
+    sp.set_bool(lt::settings_pack::enable_incoming_tcp, true);
+    sp.set_bool(lt::settings_pack::enable_outgoing_utp, true);
+    sp.set_bool(lt::settings_pack::enable_incoming_utp, true);
+    sp.set_int(lt::settings_pack::mixed_mode_algorithm, lt::settings_pack::prefer_tcp);
+    sp.set_int(lt::settings_pack::max_webtorrent_offers, 16);
+
+    // Protocol encryption with fallback to normal
+    sp.set_int(lt::settings_pack::out_enc_policy, lt::settings_pack::pe_enabled);
+    sp.set_int(lt::settings_pack::in_enc_policy, lt::settings_pack::pe_enabled);
+    sp.set_int(lt::settings_pack::allowed_enc_level, lt::settings_pack::pe_both);
+    sp.set_bool(lt::settings_pack::prefer_rc4, true);
+
+    // Tracker & swarm speed maximization
+    sp.set_bool(lt::settings_pack::announce_to_all_tiers, true);
+    sp.set_bool(lt::settings_pack::announce_to_all_trackers, true);
+    sp.set_int(lt::settings_pack::connections_limit, 800);
+    sp.set_int(lt::settings_pack::connection_speed, 100);
+    sp.set_bool(lt::settings_pack::smooth_connects, false);
+    sp.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
+    sp.set_int(lt::settings_pack::active_downloads, 64);
+    sp.set_int(lt::settings_pack::active_seeds, 64);
+    sp.set_int(lt::settings_pack::active_limit, 128);
+    sp.set_int(lt::settings_pack::active_checking, 4);
+    sp.set_int(lt::settings_pack::max_out_request_queue, 2000);
+    sp.set_int(lt::settings_pack::max_allowed_in_request_queue, 1000);
+    sp.set_bool(lt::settings_pack::strict_end_game_mode, false);
+    sp.set_int(lt::settings_pack::peer_turnover, 8);
+    sp.set_int(lt::settings_pack::peer_turnover_cutoff, 80);
+    sp.set_int(lt::settings_pack::peer_turnover_interval, 120);
+
+    if (const char* allow_local = std::getenv("FLOWINGSIDE_ALLOW_LOCAL_TRACKERS");
+        allow_local && *allow_local == '1') {
+        sp.set_bool(lt::settings_pack::ssrf_mitigation, false);
+    }
+
+    int cores = cpu_count();
+    sp.set_int(lt::settings_pack::aio_threads, std::max(4, cores * 2));
+    sp.set_int(lt::settings_pack::hashing_threads, std::max(2, cores));
+    int max_disk_q = (ram <= 4ULL * 1024 * 1024 * 1024) ? (32 * 1024 * 1024) : (128 * 1024 * 1024);
+    sp.set_int(lt::settings_pack::max_queued_disk_bytes, max_disk_q);
+    sp.set_int(lt::settings_pack::send_buffer_watermark, 8 * 1024 * 1024);
+    sp.set_int(lt::settings_pack::send_buffer_low_watermark, 1 * 1024 * 1024);
+    sp.set_int(lt::settings_pack::send_buffer_watermark_factor, 150);
+
+    sp.set_int(lt::settings_pack::alert_queue_size, 4096);
+    sp.set_int(lt::settings_pack::alert_mask,
+               static_cast<int>(static_cast<unsigned int>(
+                   lt::alert_category::error | lt::alert_category::status |
+                   lt::alert_category::tracker | lt::alert_category::port_mapping |
+                   lt::alert_category::peer | lt::alert_category::storage)));
+
+    impl_->session = std::make_unique<lt::session>(std::move(params));
+    impl_->running.store(true);
+    impl_->alert_thread = std::thread([this] { impl_->alert_loop(); });
+    log_info("TorrentEngine started on port " + std::to_string(impl_->listen_port) +
+             " disk_io=" + impl_->disk_backend_name);
+    return true;
+}
+
+void TorrentEngine::shutdown() {
+    if (!impl_->session) return;
+
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        for (const auto& [h, info] : impl_->by_handle) {
+            if (h.is_valid()) {
+                h.save_resume_data(lt::torrent_handle::save_info_dict);
+            }
+        }
+    }
+
+    // Drain any pending resume alerts briefly
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    impl_->running.store(false);
+    if (impl_->alert_thread.joinable()) impl_->alert_thread.join();
+
+    std::vector<lt::alert*> tail;
+    impl_->session->pop_alerts(&tail);
+    for (lt::alert* a : tail) impl_->handle_alert(a);
+
+    try {
+        auto state = impl_->session->session_state();
+        auto buf = lt::write_session_params_buf(state);
+        std::vector<uint8_t> raw(buf.begin(), buf.end());
+        impl_->db.set_kv("dht_session_params", raw);
+    } catch (...) {
+    }
+
+    impl_->session.reset();
+    log_info("TorrentEngine shut down cleanly");
+}
+
+bool TorrentEngine::add_task(const TaskRecord& task, std::string& err) {
+    if (!impl_->session) {
+        err = "TorrentEngine not started";
+        return false;
+    }
+
+    lt::add_torrent_params atp;
+    std::vector<uint8_t> raw_torrent;
+    std::string ih_hex;
+    bool is_private = false;
+
+    SourceKind kind = classify_source(task.source);
+    if (kind == SourceKind::Magnet) {
+        lt::error_code ec;
+        atp = lt::parse_magnet_uri(task.source, ec);
+        if (ec) {
+            err = "Invalid magnet URI: " + ec.message();
+            return false;
+        }
+        ih_hex = primary_hash_hex(atp.info_hashes);
+        // Check if we already cached metadata + resume data
+        if (auto cached = impl_->db.find_torrent_meta_by_hash(ih_hex)) {
+            if (!cached->resume_data.empty()) {
+                lt::error_code rec;
+                lt::span<const char> sp(reinterpret_cast<const char*>(cached->resume_data.data()),
+                                        cached->resume_data.size());
+                auto r_atp = lt::read_resume_data(sp, rec);
+                if (!rec) atp = std::move(r_atp);
+            } else if (!cached->raw_torrent.empty()) {
+                lt::error_code lec;
+                lt::span<const char> sp(reinterpret_cast<const char*>(cached->raw_torrent.data()),
+                                        cached->raw_torrent.size());
+                auto ti = std::make_shared<lt::torrent_info>(sp, lec, lt::from_span);
+                if (!lec) atp.ti = ti;
+            }
+        }
+    } else {
+        std::vector<char> file_bytes;
+        if (kind == SourceKind::TorrentUrl) {
+            if (auto cached = impl_->db.find_torrent_meta_by_source(task.source);
+                cached && !cached->raw_torrent.empty()) {
+                file_bytes.assign(cached->raw_torrent.begin(), cached->raw_torrent.end());
+            } else {
+                if (!download_torrent_url(task.source, file_bytes, err)) {
+                    err = "Failed to download .torrent: " + err;
+                    return false;
+                }
+            }
+        } else {
+            std::ifstream in(task.source, std::ios::binary);
+            if (!in.is_open()) {
+                err = "Cannot open .torrent file: " + task.source;
+                return false;
+            }
+            file_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        raw_torrent.assign(file_bytes.begin(), file_bytes.end());
+        lt::error_code ec;
+        lt::span<const char> sp(file_bytes.data(), file_bytes.size());
+        lt::load_torrent_limits lim;
+        lim.max_pieces = 1000000;
+        atp = lt::load_torrent_buffer(sp, ec, lim);
+        if (ec || !atp.ti) {
+            err = "Invalid .torrent data: " + ec.message();
+            return false;
+        }
+        ih_hex = primary_hash_hex(atp.ti->info_hashes());
+        is_private = atp.ti->priv();
+        impl_->db.upsert_torrent_meta(build_meta_record(*atp.ti, task.source, raw_torrent));
+
+        if (auto cached = impl_->db.find_torrent_meta_by_hash(ih_hex);
+            cached && !cached->resume_data.empty()) {
+            lt::error_code rec;
+            lt::span<const char> rsp(reinterpret_cast<const char*>(cached->resume_data.data()),
+                                     cached->resume_data.size());
+            auto r_atp = lt::read_resume_data(rsp, rec);
+            if (!rec) {
+                r_atp.ti = atp.ti;
+                atp = std::move(r_atp);
+            }
+        }
+    }
+
+    // Resolve output directory per TASK.md rules
+    std::string base = !task.location.empty() ? task.location : task.caller_cwd;
+    std::filesystem::path save_path(base);
+    bool single_file_adjusted = false;
+    if (atp.ti && atp.ti->num_files() == 1) {
+        save_path = save_path / sanitize_name(atp.ti->name());
+        single_file_adjusted = true;
+    } else if (!atp.ti) {
+        // For magnets without metadata yet, put in base; metadata_received_alert adjusts if single-file
+    }
+    std::error_code fsec;
+    std::filesystem::create_directories(save_path, fsec);
+    atp.save_path = save_path.string();
+
+    if (task.status == "paused") {
+        atp.flags |= lt::torrent_flags::paused;
+    } else {
+        atp.flags &= ~lt::torrent_flags::paused;
+    }
+    atp.flags &= ~lt::torrent_flags::auto_managed;
+
+    if (atp.ti && !task.selected_files.empty()) {
+        const auto& fs = atp.ti->files();
+        std::vector<std::string> paths;
+        paths.reserve(fs.num_files());
+        for (int i = 0; i < fs.num_files(); ++i) paths.push_back(fs.file_path(lt::file_index_t(i)));
+        auto sel = parse_file_selection(task.selected_files, paths);
+        atp.file_priorities.resize(fs.num_files(), lt::dont_download);
+        for (int i = 0; i < fs.num_files(); ++i) {
+            if (!fs.pad_file_at(lt::file_index_t(i)) && sel[i]) {
+                atp.file_priorities[i] = lt::default_priority;
+            }
+        }
+    }
+
+    lt::error_code aec;
+    lt::torrent_handle h = impl_->session->add_torrent(std::move(atp), aec);
+    if (aec || !h.is_valid()) {
+        err = "session::add_torrent failed: " + aec.message();
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        Impl::ActiveTorrent info;
+        info.task_id = task.id;
+        info.handle = h;
+        info.selected_files = task.selected_files;
+        info.location_base = base;
+        info.info_hash = ih_hex;
+        info.single_file_dir_adjusted = single_file_adjusted;
+        impl_->by_handle[h] = info;
+        impl_->by_task_id[task.id] = h;
+    }
+
+    impl_->inject_trackers_and_peers(h, ih_hex, is_private);
+    return true;
+}
+
+bool TorrentEngine::pause_task(int64_t task_id) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    auto it = impl_->by_task_id.find(task_id);
+    if (it == impl_->by_task_id.end() || !it->second.is_valid()) return false;
+    it->second.pause();
+    it->second.save_resume_data(lt::torrent_handle::save_info_dict);
+    return true;
+}
+
+bool TorrentEngine::resume_task(int64_t task_id) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    auto it = impl_->by_task_id.find(task_id);
+    if (it == impl_->by_task_id.end() || !it->second.is_valid()) return false;
+    if (auto hit = impl_->by_handle.find(it->second); hit != impl_->by_handle.end()) {
+        hit->second.completion_reported = false;
+    }
+    it->second.resume();
+    return true;
+}
+
+bool TorrentEngine::remove_task(int64_t task_id, bool delete_files) {
+    lt::torrent_handle h;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        auto it = impl_->by_task_id.find(task_id);
+        if (it == impl_->by_task_id.end()) return false;
+        h = it->second;
+        impl_->by_task_id.erase(it);
+        impl_->by_handle.erase(h);
+    }
+    if (impl_->session && h.is_valid()) {
+        impl_->session->remove_torrent(h, delete_files ? lt::session::delete_files : lt::remove_flags_t{});
+    }
+    return true;
+}
+
+bool TorrentEngine::update_file_selection(int64_t task_id, const std::string& selected_files_spec) {
+    lt::torrent_handle h;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        auto it = impl_->by_task_id.find(task_id);
+        if (it == impl_->by_task_id.end()) return false;
+        h = it->second;
+        if (auto hit = impl_->by_handle.find(h); hit != impl_->by_handle.end()) {
+            hit->second.selected_files = selected_files_spec;
+        }
+    }
+    if (h.is_valid()) {
+        apply_selection_to_handle(h, selected_files_spec);
+    }
+    return true;
+}
+
+bool TorrentEngine::add_tracker_to_task(int64_t task_id, const std::string& tracker_url) {
+    lt::torrent_handle h;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        auto it = impl_->by_task_id.find(task_id);
+        if (it == impl_->by_task_id.end()) return false;
+        h = it->second;
+    }
+    if (!h.is_valid()) return false;
+    h.add_tracker(lt::announce_entry(tracker_url));
+    h.force_reannounce();
+    return true;
+}
+
+Json TorrentEngine::probe_torrent(const std::string& source, int timeout_ms) {
+    SourceKind kind = classify_source(source);
+    if (kind == SourceKind::TorrentFile || kind == SourceKind::TorrentUrl) {
+        if (auto cached = impl_->db.find_torrent_meta_by_source(source)) {
+            auto peers = impl_->db.get_peers_for_hash(
+                !cached->info_hash_v2.empty() ? cached->info_hash_v2 : cached->info_hash_v1, 50);
+            Json j = meta_record_to_json(*cached, peers);
+            j["cache_hit"] = true;
+            return j;
+        }
+
+        std::vector<char> file_bytes;
+        if (kind == SourceKind::TorrentUrl) {
+            std::string err;
+            if (!download_torrent_url(source, file_bytes, err)) {
+                Json e = Json::object();
+                e["error"] = err;
+                return e;
+            }
+        } else {
+            std::ifstream in(source, std::ios::binary);
+            if (!in.is_open()) {
+                Json e = Json::object();
+                e["error"] = "Cannot open file: " + source;
+                return e;
+            }
+            file_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+
+        lt::error_code ec;
+        lt::span<const char> sp(file_bytes.data(), file_bytes.size());
+        lt::load_torrent_limits lim;
+        lim.max_pieces = 1000000;
+        auto atp = lt::load_torrent_buffer(sp, ec, lim);
+        if (ec || !atp.ti) {
+            Json e = Json::object();
+            e["error"] = "Invalid torrent: " + ec.message();
+            return e;
+        }
+        std::vector<uint8_t> raw(file_bytes.begin(), file_bytes.end());
+        auto rec = build_meta_record(*atp.ti, source, raw);
+        impl_->db.upsert_torrent_meta(rec);
+        auto peers = impl_->db.get_peers_for_hash(
+            !rec.info_hash_v2.empty() ? rec.info_hash_v2 : rec.info_hash_v1, 50);
+        Json j = meta_record_to_json(rec, peers);
+        j["cache_hit"] = false;
+        return j;
+    }
+
+    // Magnet URI
+    lt::error_code ec;
+    lt::add_torrent_params atp = lt::parse_magnet_uri(source, ec);
+    if (ec) {
+        Json e = Json::object();
+        e["error"] = "Invalid magnet URI: " + ec.message();
+        return e;
+    }
+    std::string ih_hex = primary_hash_hex(atp.info_hashes);
+    if (auto cached = impl_->db.find_torrent_meta_by_hash(ih_hex);
+        cached && !cached->files_json.empty() && cached->files_json != "[]") {
+        auto peers = impl_->db.get_peers_for_hash(ih_hex, 50);
+        Json j = meta_record_to_json(*cached, peers);
+        j["cache_hit"] = true;
+        return j;
+    }
+
+    if (impl_->session && timeout_ms > 0) {
+        atp.save_path = (cache_dir() / "probe_tmp").string();
+        std::error_code fsec;
+        std::filesystem::create_directories(atp.save_path, fsec);
+        atp.flags |= lt::torrent_flags::upload_mode;
+        atp.flags &= ~lt::torrent_flags::auto_managed;
+
+        auto waiter = std::make_shared<Impl::ProbeWaiter>();
+        lt::torrent_handle h = impl_->session->add_torrent(atp, ec);
+        if (!ec && h.is_valid()) {
+            {
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                impl_->probe_waiters[h] = waiter;
+            }
+            impl_->inject_trackers_and_peers(h, ih_hex, false);
+            {
+                std::unique_lock<std::mutex> wlk(waiter->mu);
+                waiter->cv.wait_for(wlk, std::chrono::milliseconds(timeout_ms),
+                                    [&] { return waiter->done; });
+            }
+            {
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                impl_->probe_waiters.erase(h);
+            }
+            impl_->session->remove_torrent(h, lt::session::delete_files);
+            if (waiter->done) {
+                auto peers = impl_->db.get_peers_for_hash(ih_hex, 50);
+                Json j = meta_record_to_json(waiter->meta, peers);
+                j["cache_hit"] = false;
+                return j;
+            }
+        }
+    }
+
+    // Fallback: return what is known directly from the magnet URI
+    Json j = Json::object();
+    j["kind"] = "torrent";
+    if (atp.info_hashes.has_v1()) j["info_hash_v1"] = hash_to_hex(atp.info_hashes.v1);
+    if (atp.info_hashes.has_v2()) j["info_hash_v2"] = hash_to_hex(atp.info_hashes.v2);
+    j["version"] = torrent_version_str(atp.info_hashes);
+    j["name"] = atp.name.empty() ? derive_name_from_source(source) : atp.name;
+    j["magnet_uri"] = source;
+    Json trks = Json::array();
+    for (const auto& u : atp.trackers) trks.push_back(u);
+    j["trackers"] = std::move(trks);
+    Json ws = Json::array();
+    for (const auto& u : atp.url_seeds) ws.push_back(u);
+    j["web_seeds"] = std::move(ws);
+    j["metadata_fetched"] = false;
+    return j;
+}
+
+Json TorrentEngine::get_status_info() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    Json j = Json::object();
+    j["running"] = impl_->session != nullptr;
+    j["listen_port"] = impl_->listen_port;
+    j["disk_io"] = impl_->disk_backend_name;
+    j["dht_enabled"] = impl_->dht_enabled;
+    j["upnp_mapped_tcp"] = impl_->mapped_port_tcp;
+    j["upnp_mapped_udp"] = impl_->mapped_port_udp;
+    j["active_torrents"] = static_cast<int64_t>(impl_->by_handle.size());
+    return j;
+}
+
+}  // namespace fs_app
