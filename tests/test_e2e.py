@@ -430,6 +430,7 @@ def test_5_bittorrent_v1_v2_hybrid_and_selective(home: Path, work: Path):
     sp.settings["enable_lsd"] = False
     sp.settings["enable_upnp"] = False
     sp.settings["enable_natpmp"] = False
+    sp.settings["ssrf_mitigation"] = False
     sp.settings["allow_multiple_connections_per_ip"] = True
     seeder = lt.session(sp)
 
@@ -438,19 +439,19 @@ def test_5_bittorrent_v1_v2_hybrid_and_selective(home: Path, work: Path):
     atp.ti = ti
     atp.save_path = str(seed_root)
     atp.flags |= lt.torrent_flags.seed_mode
-    seeder.add_torrent(atp)
+    h_seed = seeder.add_torrent(atp)
+    wait_for(lambda: h_seed.status().is_seeding, timeout=10.0, desc="seeder ready")
 
-    # Pre-seed discovered_peers in cache or connect via magnet peer hint?
-    # Note: Magnet x.pe= or discovered_peers! Let's insert loopback peer into discovered_peers via magnet x.pe or pre-run!
-    # Better: use magnet with &x.pe=127.0.0.1:<port> OR test .torrent + pre-cached peer!
-    ih_v2 = str(ti.info_hashes().v2)
-    # Run `flowingside info` on t_hyb already populated torrent_meta_cache; let's also add peer into discovered_peers
+    ih_v1 = str(ti.info_hashes().v1) if ti.info_hashes().has_v1() else ""
+    ih_v2 = str(ti.info_hashes().v2) if ti.info_hashes().has_v2() else ""
     import sqlite3
     conn = sqlite3.connect(str(home / "cache" / "cache.db"))
-    conn.execute(
-        "INSERT OR REPLACE INTO discovered_peers(info_hash, ip, port, source, last_seen) VALUES(?, '127.0.0.1', ?, 'test', ?)",
-        (ih_v2, seeder_port, int(time.time())),
-    )
+    for ih in (ih_v1, ih_v2):
+        if ih:
+            conn.execute(
+                "INSERT OR REPLACE INTO discovered_peers(info_hash, ip, port, source, last_seen) VALUES(?, '127.0.0.1', ?, 'test', ?)",
+                (ih, seeder_port, int(time.time())),
+            )
     conn.commit()
     conn.close()
 
@@ -461,8 +462,13 @@ def test_5_bittorrent_v1_v2_hybrid_and_selective(home: Path, work: Path):
 
     dl_keep = dl_dir / "PackBundle" / "keep.bin"
     dl_skip = dl_dir / "PackBundle" / "skip.bin"
-    wait_for(lambda: dl_keep.exists() and hashlib.sha256(dl_keep.read_bytes()).hexdigest() == sha0,
-             timeout=25.0, desc="BitTorrent hybrid selective file download")
+    try:
+        wait_for(lambda: dl_keep.exists() and hashlib.sha256(dl_keep.read_bytes()).hexdigest() == sha0,
+                 timeout=25.0, desc="BitTorrent hybrid selective file download")
+    except AssertionError:
+        log_p = home / "state" / "daemon.log"
+        log_txt = log_p.read_text()[-1500:] if log_p.exists() else "<no log>"
+        raise AssertionError(f"BT download timed out (tid={tid}). daemon.log:\n{log_txt}")
 
     assert not dl_skip.exists() or dl_skip.stat().st_size == 0, "Unselected skip.bin should not be downloaded"
     wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=12.0, desc="auto-exit after torrent finish")

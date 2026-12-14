@@ -217,6 +217,9 @@ jobs:
         with:
           release: '14.2'
           prepare: |
+            mkdir -p /usr/local/etc/pkg/repos
+            printf 'FreeBSD: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest" }\n' > /usr/local/etc/pkg/repos/FreeBSD.conf
+            pkg update -f
             pkg install -y pkgconf libtorrent-rasterbar boost-libs curl libssh2 sqlite3 pugixml zstd ffmpeg python3
           run: |
             python3 build.py --release --test -j2
@@ -258,8 +261,7 @@ jobs:
         with:
           prepare: |
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
-            pkgin -y update
-            pkgin -y install pkgconf clang libtorrent-rasterbar boost-headers boost-libs curl libssh2 sqlite3 pugixml zstd ffmpeg python312
+            /usr/sbin/pkg_add -u pkgconf clang libtorrent-rasterbar boost-headers boost-libs curl libssh2 sqlite3 pugixml zstd ffmpeg python312
           run: |
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
             PY=$(command -v python3 || ls /usr/pkg/bin/python3.* | head -n1)
