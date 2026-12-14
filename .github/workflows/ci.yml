@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   ubuntu-x86_64:
     name: Build & Test (Ubuntu x86_64)
@@ -215,12 +219,13 @@ jobs:
       - name: Build and test in FreeBSD VM
         uses: vmactions/freebsd-vm@v1
         with:
-          release: '14.2'
+          release: '14'
           prepare: |
-            mkdir -p /usr/local/etc/pkg/repos
-            printf 'FreeBSD: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest" }\n' > /usr/local/etc/pkg/repos/FreeBSD.conf
-            env IGNORE_OSVERSION=yes pkg update -f
-            env IGNORE_OSVERSION=yes pkg install -y pkgconf libtorrent-rasterbar2 boost-libs curl libssh2 sqlite3 pugixml zstd ffmpeg python3
+            env ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes pkg install -y pkgconf libtorrent-rasterbar2 boost-libs curl libssh2 sqlite3 pugixml zstd python3 || {
+              mkdir -p /usr/local/etc/pkg/repos
+              printf 'FreeBSD: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest" }\n' > /usr/local/etc/pkg/repos/FreeBSD.conf
+              env ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes pkg install -y pkgconf libtorrent-rasterbar2 boost-libs curl libssh2 sqlite3 pugixml zstd python3
+            }
           run: |
             python3 build.py --release --test -j2
             python3 tests/test_e2e.py
