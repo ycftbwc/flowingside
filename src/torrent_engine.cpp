@@ -785,13 +785,17 @@ bool TorrentEngine::add_task(const TaskRecord& task, std::string& err) {
             file_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
         raw_torrent.assign(file_bytes.begin(), file_bytes.end());
-        lt::error_code ec;
         lt::span<const char> sp(file_bytes.data(), file_bytes.size());
         lt::load_torrent_limits lim;
         lim.max_pieces = 1000000;
-        atp = lt::load_torrent_buffer(sp, ec, lim);
-        if (ec || !atp.ti) {
-            err = "Invalid .torrent data: " + ec.message();
+        try {
+            atp = lt::load_torrent_buffer(sp, lim);
+        } catch (const std::exception& e) {
+            err = std::string("Invalid .torrent data: ") + e.what();
+            return false;
+        }
+        if (!atp.ti) {
+            err = "Invalid .torrent data: missing torrent_info";
             return false;
         }
         ih_hex = primary_hash_hex(atp.ti->info_hashes());
@@ -966,15 +970,21 @@ Json TorrentEngine::probe_torrent(const std::string& source, int timeout_ms) {
             file_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
 
-        lt::error_code ec;
         lt::span<const char> sp(file_bytes.data(), file_bytes.size());
         lt::load_torrent_limits lim;
         lim.max_pieces = 1000000;
-        auto atp = lt::load_torrent_buffer(sp, ec, lim);
-        if (ec || !atp.ti) {
-            Json e = Json::object();
-            e["error"] = "Invalid torrent: " + ec.message();
-            return e;
+        lt::add_torrent_params atp;
+        try {
+            atp = lt::load_torrent_buffer(sp, lim);
+        } catch (const std::exception& e) {
+            Json eobj = Json::object();
+            eobj["error"] = std::string("Invalid torrent: ") + e.what();
+            return eobj;
+        }
+        if (!atp.ti) {
+            Json eobj = Json::object();
+            eobj["error"] = "Invalid torrent: missing torrent_info";
+            return eobj;
         }
         std::vector<uint8_t> raw(file_bytes.begin(), file_bytes.end());
         auto rec = build_meta_record(*atp.ti, source, raw);
