@@ -291,6 +291,9 @@ def pick_video_encoder() -> list[str]:
 
 
 def test_4_hls_aes128_and_dash(home: Path, work: Path):
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        print("[SKIP] E2E 4: ffmpeg/ffprobe not installed on this minimal environment")
+        return
     env = make_env(home)
     media_src = work / "stream_src"
     media_src.mkdir(parents=True, exist_ok=True)
