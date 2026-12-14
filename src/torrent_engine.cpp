@@ -615,7 +615,7 @@ bool TorrentEngine::start(const std::filesystem::path& probe_storage_path) {
     sp.set_str(lt::settings_pack::dht_bootstrap_nodes,
                "router.bittorrent.com:6881,dht.transmissionbt.com:6881,"
                "router.utorrent.com:6881,dht.aelitis.com:6881");
-#if LIBTORRENT_VERSION_NUM >= 20100 && defined(TORRENT_USE_RTC)
+#if LIBTORRENT_VERSION_NUM >= 20102 && defined(TORRENT_USE_RTC)
     sp.set_str(lt::settings_pack::webtorrent_stun_server, "stun.l.google.com:19302");
 #endif
 
@@ -638,7 +638,7 @@ bool TorrentEngine::start(const std::filesystem::path& probe_storage_path) {
     sp.set_bool(lt::settings_pack::enable_outgoing_utp, true);
     sp.set_bool(lt::settings_pack::enable_incoming_utp, true);
     sp.set_int(lt::settings_pack::mixed_mode_algorithm, lt::settings_pack::prefer_tcp);
-#if LIBTORRENT_VERSION_NUM >= 20100 && defined(TORRENT_USE_RTC)
+#if LIBTORRENT_VERSION_NUM >= 20102 && defined(TORRENT_USE_RTC)
     sp.set_int(lt::settings_pack::max_webtorrent_offers, 16);
 #endif
 

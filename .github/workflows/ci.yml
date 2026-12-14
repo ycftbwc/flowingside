@@ -219,8 +219,8 @@ jobs:
           prepare: |
             mkdir -p /usr/local/etc/pkg/repos
             printf 'FreeBSD: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest" }\n' > /usr/local/etc/pkg/repos/FreeBSD.conf
-            pkg update -f
-            pkg install -y pkgconf libtorrent-rasterbar boost-libs curl libssh2 sqlite3 pugixml zstd ffmpeg python3
+            env IGNORE_OSVERSION=yes pkg update -f
+            env IGNORE_OSVERSION=yes pkg install -y pkgconf libtorrent-rasterbar boost-libs curl libssh2 sqlite3 pugixml zstd ffmpeg python3
           run: |
             python3 build.py --release --test -j2
             python3 tests/test_e2e.py
@@ -261,7 +261,14 @@ jobs:
         with:
           prepare: |
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
-            /usr/sbin/pkg_add -u pkgconf clang libtorrent-rasterbar boost-headers boost-libs curl libssh2 sqlite3 pugixml zstd ffmpeg python312
+            /usr/sbin/pkg_add -u pkgconf clang libtorrent-rasterbar boost-headers boost-libs curl libssh2 sqlite3 pugixml zstd python312
+            (/usr/sbin/pkg_add -u ffmpeg7 || /usr/sbin/pkg_add -u ffmpeg6 || /usr/sbin/pkg_add -u ffmpeg5)
+            for b in ffmpeg ffprobe; do
+              if ! command -v $b >/dev/null 2>&1; then
+                target=$(ls /usr/pkg/bin/${b}* 2>/dev/null | head -n1 || true)
+                [ -n "$target" ] && ln -sf "$target" "/usr/pkg/bin/$b"
+              fi
+            done
           run: |
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
             PY=$(command -v python3 || ls /usr/pkg/bin/python3.* | head -n1)

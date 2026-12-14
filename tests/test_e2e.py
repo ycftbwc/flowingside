@@ -460,6 +460,15 @@ def test_5_bittorrent_v1_v2_hybrid_and_selective(home: Path, work: Path):
     ], env, work).stdout)
     tid = add_res["created_ids"][0]
 
+    # Also nudge seeder -> daemon connection on loopback for BSD/strict kernels
+    try:
+        st = json.loads(run_cli(["status"], env, work).stdout)
+        fs_port = st.get("torrent_engine", {}).get("listen_port", 0)
+        if fs_port:
+            h_seed.connect_peer(("127.0.0.1", int(fs_port)))
+    except Exception:
+        pass
+
     dl_keep = dl_dir / "PackBundle" / "keep.bin"
     dl_skip = dl_dir / "PackBundle" / "skip.bin"
     try:
@@ -468,7 +477,11 @@ def test_5_bittorrent_v1_v2_hybrid_and_selective(home: Path, work: Path):
     except AssertionError:
         log_p = home / "state" / "daemon.log"
         log_txt = log_p.read_text()[-1500:] if log_p.exists() else "<no log>"
-        raise AssertionError(f"BT download timed out (tid={tid}). daemon.log:\n{log_txt}")
+        t_out = run_cli(["tasks", "--json"], env, work, check=False).stdout
+        s_st = h_seed.status()
+        raise AssertionError(
+            f"BT download timed out (tid={tid}). tasks={t_out} seeder=(state={s_st.state}, peers={s_st.num_peers}, err={s_st.errc}) daemon.log:\n{log_txt}"
+        )
 
     assert not dl_skip.exists() or dl_skip.stat().st_size == 0, "Unselected skip.bin should not be downloaded"
     wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=12.0, desc="auto-exit after torrent finish")
