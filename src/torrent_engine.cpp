@@ -18,7 +18,12 @@
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/mmap_disk_io.hpp>
 #include <libtorrent/peer_info.hpp>
+#include <libtorrent/version.hpp>
+#if LIBTORRENT_VERSION_NUM >= 20100
 #include <libtorrent/pread_disk_io.hpp>
+#else
+#include <libtorrent/posix_disk_io.hpp>
+#endif
 #include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_params.hpp>
@@ -588,8 +593,13 @@ bool TorrentEngine::start(const std::filesystem::path& probe_storage_path) {
     bool rotational = detect_storage_is_rotational(probe_storage_path);
     uint64_t ram = total_ram_bytes();
     if (rotational || ram < 6ULL * 1024 * 1024 * 1024) {
+#if LIBTORRENT_VERSION_NUM >= 20100
         params.disk_io_constructor = lt::pread_disk_io_constructor;
         impl_->disk_backend_name = "pread";
+#else
+        params.disk_io_constructor = lt::posix_disk_io_constructor;
+        impl_->disk_backend_name = "posix";
+#endif
     } else {
         params.disk_io_constructor = lt::mmap_disk_io_constructor;
         impl_->disk_backend_name = "mmap";
@@ -605,7 +615,9 @@ bool TorrentEngine::start(const std::filesystem::path& probe_storage_path) {
     sp.set_str(lt::settings_pack::dht_bootstrap_nodes,
                "router.bittorrent.com:6881,dht.transmissionbt.com:6881,"
                "router.utorrent.com:6881,dht.aelitis.com:6881");
+#if LIBTORRENT_VERSION_NUM >= 20100
     sp.set_str(lt::settings_pack::webtorrent_stun_server, "stun.l.google.com:19302");
+#endif
 
     // Discovery & NAT traversal
     sp.set_bool(lt::settings_pack::enable_dht, true);
@@ -626,7 +638,9 @@ bool TorrentEngine::start(const std::filesystem::path& probe_storage_path) {
     sp.set_bool(lt::settings_pack::enable_outgoing_utp, true);
     sp.set_bool(lt::settings_pack::enable_incoming_utp, true);
     sp.set_int(lt::settings_pack::mixed_mode_algorithm, lt::settings_pack::prefer_tcp);
+#if LIBTORRENT_VERSION_NUM >= 20100
     sp.set_int(lt::settings_pack::max_webtorrent_offers, 16);
+#endif
 
     // Protocol encryption with fallback to normal
     sp.set_int(lt::settings_pack::out_enc_policy, lt::settings_pack::pe_enabled);

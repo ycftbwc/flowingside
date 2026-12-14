@@ -3,6 +3,8 @@
 import argparse
 import concurrent.futures
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -75,6 +77,15 @@ def needs_rebuild(src: Path, obj: Path, dep: Path) -> bool:
     return False
 
 
+def detect_libtorrent_flags() -> list[str]:
+    for pc in ("pkg-config", "pkgconf"):
+        if shutil.which(pc):
+            res = subprocess.run([pc, "--cflags", "libtorrent-rasterbar"], capture_output=True, text=True)
+            if res.returncode == 0 and res.stdout.strip():
+                return shlex.split(res.stdout)
+    return list(LIBTORRENT_FLAGS)
+
+
 def compile_unit(src: Path, obj: Path, dep: Path, opt_flags: list[str], extra_flags: list[str]) -> float:
     t0 = time.monotonic()
     cmd = (
@@ -94,18 +105,23 @@ def compile_unit(src: Path, obj: Path, dep: Path, opt_flags: list[str], extra_fl
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--release", action="store_true", help="Build with -O3 -march=native")
+    ap.add_argument("--release", action="store_true", help="Build portable optimized binary (-O3)")
+    ap.add_argument("--native", action="store_true", help="Build CPU-native optimized binary (-O3 -march=native)")
     ap.add_argument("--test", action="store_true", help="Build and run C++ unit tests")
     ap.add_argument("--clean", action="store_true", help="Clean build directory first")
     ap.add_argument("-j", "--jobs", type=int, default=3, help="Parallel compile jobs (excluding torrent_engine)")
     args = ap.parse_args()
 
     if args.clean and BUILD_DIR.exists():
-        import shutil
         shutil.rmtree(BUILD_DIR)
 
     OBJ_DIR.mkdir(parents=True, exist_ok=True)
-    opt_flags = ["-O3", "-march=native"] if args.release else ["-O2"]
+    if args.native:
+        opt_flags = ["-O3", "-march=native"]
+    elif args.release:
+        opt_flags = ["-O3"]
+    else:
+        opt_flags = ["-O2"]
 
     srcs = sorted(SRC_DIR.glob("*.cpp"))
     if not srcs:
@@ -143,7 +159,7 @@ def main() -> int:
         objs.append(t_obj)
         if needs_rebuild(torrent_src, t_obj, t_dep):
             print("Compiling torrent_engine.cpp solo (libtorrent/Boost isolation)...", flush=True)
-            compile_unit(torrent_src, t_obj, t_dep, opt_flags, LIBTORRENT_FLAGS)
+            compile_unit(torrent_src, t_obj, t_dep, opt_flags, detect_libtorrent_flags())
 
     bin_path = BUILD_DIR / "flowingside"
     need_link = not bin_path.exists() or any(o.stat().st_mtime > bin_path.stat().st_mtime for o in objs)

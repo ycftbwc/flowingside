@@ -10,12 +10,15 @@ SRCS := $(filter-out src/torrent_engine.cpp, $(wildcard src/*.cpp))
 OBJS := $(patsubst src/%.cpp, build/obj/%.o, $(SRCS))
 LT_OBJ := build/obj/torrent_engine.o
 
-.PHONY: all clean test release
+.PHONY: all clean test release native
 
 all: build/flowingside
 
-release: CXXFLAGS := -std=c++23 -O3 -march=native -Wall -Wextra -Wno-unused-parameter -fexceptions -pthread -Isrc
+release: CXXFLAGS := -std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter -fexceptions -pthread -Isrc
 release: all
+
+native: CXXFLAGS := -std=c++23 -O3 -march=native -Wall -Wextra -Wno-unused-parameter -fexceptions -pthread -Isrc
+native: all
 
 build/obj:
 	@mkdir -p build/obj

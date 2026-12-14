@@ -162,10 +162,25 @@ struct DirectEngine::Impl {
         curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "");  // transparent decompression for non-range if needed
         if (starts_with_icase(url, "https://")) {
-            curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
-            curl_easy_setopt(easy, CURLOPT_ALTSVC, altsvc_path.c_str());
-            curl_easy_setopt(easy, CURLOPT_ALTSVC_CTRL,
-                             static_cast<long>(CURLALTSVC_H1 | CURLALTSVC_H2 | CURLALTSVC_H3));
+            static const bool has_h3 = []() {
+#ifdef CURL_VERSION_HTTP3
+                const curl_version_info_data* v = curl_version_info(CURLVERSION_NOW);
+                return v && (v->features & CURL_VERSION_HTTP3) != 0;
+#else
+                return false;
+#endif
+            }();
+            if (has_h3) {
+                curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
+                curl_easy_setopt(easy, CURLOPT_ALTSVC, altsvc_path.c_str());
+                curl_easy_setopt(easy, CURLOPT_ALTSVC_CTRL,
+                                 static_cast<long>(CURLALTSVC_H1 | CURLALTSVC_H2 | CURLALTSVC_H3));
+            } else {
+                curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+                curl_easy_setopt(easy, CURLOPT_ALTSVC, altsvc_path.c_str());
+                curl_easy_setopt(easy, CURLOPT_ALTSVC_CTRL,
+                                 static_cast<long>(CURLALTSVC_H1 | CURLALTSVC_H2));
+            }
         } else if (starts_with_icase(url, "http://")) {
             curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
         }
