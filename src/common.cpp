@@ -2,12 +2,18 @@
 
 #include <openssl/evp.h>
 #include <sys/stat.h>
+#if defined(__linux__)
 #include <sys/sysmacros.h>
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -332,6 +338,7 @@ std::vector<bool> parse_file_selection(
 }
 
 bool detect_storage_is_rotational(const std::filesystem::path& path) {
+#if defined(__linux__)
     std::error_code ec;
     std::filesystem::path check = path;
     while (!check.empty() && !std::filesystem::exists(check, ec)) {
@@ -353,10 +360,14 @@ bool detect_storage_is_rotational(const std::filesystem::path& path) {
             return val != 0;
         }
     }
+#else
+    (void)path;
+#endif
     return true;
 }
 
 uint64_t total_ram_bytes() {
+#if defined(__linux__)
     std::ifstream f("/proc/meminfo");
     std::string key;
     uint64_t kb = 0;
@@ -364,10 +375,25 @@ uint64_t total_ram_bytes() {
     while (f >> key >> kb >> unit) {
         if (key == "MemTotal:") return kb * 1024ULL;
     }
+#elif defined(__FreeBSD__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (::sysctlbyname("hw.physmem", &mem, &len, nullptr, 0) == 0 && mem > 0) {
+        return mem;
+    }
+#elif defined(__OpenBSD__) || defined(__NetBSD__)
+    int mib[2] = {CTL_HW, HW_PHYSMEM64};
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (::sysctl(mib, 2, &mem, &len, nullptr, 0) == 0 && mem > 0) {
+        return mem;
+    }
+#endif
     return 4ULL * 1024 * 1024 * 1024;
 }
 
 uint64_t available_ram_bytes() {
+#if defined(__linux__)
     std::ifstream f("/proc/meminfo");
     std::string key;
     uint64_t kb = 0;
@@ -376,6 +402,9 @@ uint64_t available_ram_bytes() {
         if (key == "MemAvailable:") return kb * 1024ULL;
     }
     return 1ULL * 1024 * 1024 * 1024;
+#else
+    return total_ram_bytes() / 2;
+#endif
 }
 
 int cpu_count() {

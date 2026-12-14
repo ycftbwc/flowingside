@@ -1,6 +1,7 @@
 #include "ipc.hpp"
 #include "common.hpp"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -92,8 +93,10 @@ void IpcServer::accept_loop() {
         int prc = ::poll(&pfd, 1, 250);
         if (prc <= 0) continue;
 
-        int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+        int cfd = ::accept(listen_fd_, nullptr, nullptr);
         if (cfd < 0) continue;
+        int dflags = ::fcntl(cfd, F_GETFD, 0);
+        if (dflags >= 0) ::fcntl(cfd, F_SETFD, dflags | FD_CLOEXEC);
 
         std::string req_line;
         char buf[4096];

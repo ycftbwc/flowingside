@@ -1,10 +1,15 @@
-CXX := g++
+CXX ?= g++
+UNAME_S := $(shell uname -s)
 CXXFLAGS := -std=c++23 -O2 -Wall -Wextra -Wno-unused-parameter -fexceptions -pthread -Isrc
 LT_FLAGS := -DTORRENT_LINKING_SHARED -DBOOST_ASIO_NO_DEPRECATED -DBOOST_SYSTEM_USE_UTF8 \
             -DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_USE_LIBCRYPTO \
             -DTORRENT_SSL_PEERS -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 \
             -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1
-LDFLAGS := -ltorrent-rasterbar -lcurl -lssh2 -lsqlite3 -luring -lpugixml -lssl -lcrypto -lz -lzstd -lpthread
+LDFLAGS := -ltorrent-rasterbar -lcurl -lssh2 -lsqlite3 -lpugixml -lssl -lcrypto -lz -lzstd -lpthread
+ifeq ($(UNAME_S),Linux)
+CXXFLAGS += -DFLOWINGSIDE_HAVE_URING
+LDFLAGS += -luring
+endif
 
 SRCS := $(filter-out src/torrent_engine.cpp, $(wildcard src/*.cpp))
 OBJS := $(patsubst src/%.cpp, build/obj/%.o, $(SRCS))

@@ -26,8 +26,7 @@ private:
     const Config& cfg_;
     DispatchFn dispatch_;
     int listen_fd_ = -1;
-    int epoll_fd_ = -1;
-    int wake_fd_ = -1;
+    int wake_pipe_[2] = {-1, -1};
     int bound_port_ = 0;
     std::atomic<bool> running_{false};
     std::thread server_thread_;

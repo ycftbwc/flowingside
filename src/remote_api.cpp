@@ -5,8 +5,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <openssl/crypto.h>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -15,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <sstream>
+#include <vector>
 
 namespace fs_app {
 
@@ -36,9 +36,11 @@ std::string http_reason(int code) {
     }
 }
 
-void set_nonblock(int fd) {
+void set_nonblock_cloexec(int fd) {
     int f = ::fcntl(fd, F_GETFL, 0);
     if (f >= 0) ::fcntl(fd, F_SETFL, f | O_NONBLOCK);
+    int d = ::fcntl(fd, F_GETFD, 0);
+    if (d >= 0) ::fcntl(fd, F_SETFD, d | FD_CLOEXEC);
 }
 }  // namespace
 
@@ -67,12 +69,12 @@ bool RemoteApi::start() {
     if (!cfg_.remote_is_active()) return false;
     if (running_.load()) return true;
 
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) return false;
 
     int opt = 1;
     ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    set_nonblock(listen_fd_);
+    set_nonblock_cloexec(listen_fd_);
 
     sockaddr_in addr {};
     addr.sin_family = AF_INET;
@@ -95,17 +97,13 @@ bool RemoteApi::start() {
         bound_port_ = cfg_.remote.port;
     }
 
-    epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-    wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-
-    epoll_event ev {};
-    ev.events = EPOLLIN;
-    ev.data.fd = listen_fd_;
-    ::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, listen_fd_, &ev);
-
-    ev.events = EPOLLIN;
-    ev.data.fd = wake_fd_;
-    ::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wake_fd_, &ev);
+    if (::pipe(wake_pipe_) != 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        return false;
+    }
+    set_nonblock_cloexec(wake_pipe_[0]);
+    set_nonblock_cloexec(wake_pipe_[1]);
 
     running_.store(true);
     server_thread_ = std::thread([this] { serve_loop(); });
@@ -115,14 +113,15 @@ bool RemoteApi::start() {
 
 void RemoteApi::stop() {
     if (!running_.exchange(false)) return;
-    if (wake_fd_ >= 0) {
-        uint64_t one = 1;
-        ::write(wake_fd_, &one, sizeof(one));
+    if (wake_pipe_[1] >= 0) {
+        char b = 1;
+        ssize_t ignored = ::write(wake_pipe_[1], &b, 1);
+        (void)ignored;
     }
     if (server_thread_.joinable()) server_thread_.join();
     if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
-    if (wake_fd_ >= 0) { ::close(wake_fd_); wake_fd_ = -1; }
-    if (epoll_fd_ >= 0) { ::close(epoll_fd_); epoll_fd_ = -1; }
+    if (wake_pipe_[0] >= 0) { ::close(wake_pipe_[0]); wake_pipe_[0] = -1; }
+    if (wake_pipe_[1] >= 0) { ::close(wake_pipe_[1]); wake_pipe_[1] = -1; }
 }
 
 void RemoteApi::serve_loop() {
@@ -130,60 +129,74 @@ void RemoteApi::serve_loop() {
         std::string in_buf;
         std::string out_buf;
         size_t out_off = 0;
-        bool close_after = true;
+        bool want_write = false;
     };
     std::map<int, Conn> conns;
-    epoll_event events[32];
 
     auto close_conn = [&](int fd) {
-        ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
         ::close(fd);
         conns.erase(fd);
     };
 
     while (running_.load()) {
-        int nfds = ::epoll_wait(epoll_fd_, events, 32, 500);
+        std::vector<pollfd> pfds;
+        pfds.reserve(2 + conns.size());
+        pfds.push_back({listen_fd_, POLLIN, 0});
+        pfds.push_back({wake_pipe_[0], POLLIN, 0});
+        for (const auto& [fd, c] : conns) {
+            pfds.push_back({fd, static_cast<short>(c.want_write ? POLLOUT : POLLIN), 0});
+        }
+
+        int nfds = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 500);
         if (nfds < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        for (int i = 0; i < nfds; ++i) {
-            int fd = events[i].data.fd;
-            if (fd == wake_fd_) {
-                uint64_t v = 0;
-                ::read(wake_fd_, &v, sizeof(v));
-                continue;
+        if (nfds == 0) continue;
+
+        if (pfds[1].revents & POLLIN) {
+            char drain[64];
+            while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
+        }
+
+        if (pfds[0].revents & POLLIN) {
+            while (true) {
+                int cfd = ::accept(listen_fd_, nullptr, nullptr);
+                if (cfd < 0) break;
+                set_nonblock_cloexec(cfd);
+                conns[cfd] = Conn{};
             }
-            if (fd == listen_fd_) {
-                while (true) {
-                    int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-                    if (cfd < 0) break;
-                    epoll_event cev {};
-                    cev.events = EPOLLIN;
-                    cev.data.fd = cfd;
-                    ::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, cfd, &cev);
-                    conns[cfd] = Conn{};
-                }
-                continue;
-            }
+        }
+
+        for (size_t i = 2; i < pfds.size(); ++i) {
+            int fd = pfds[i].fd;
+            short rev = pfds[i].revents;
+            if (rev == 0) continue;
 
             auto it = conns.find(fd);
             if (it == conns.end()) continue;
             Conn& c = it->second;
 
-            if (events[i].events & (EPOLLERR | EPOLLHUP)) {
+            if (rev & (POLLERR | POLLNVAL)) {
                 close_conn(fd);
                 continue;
             }
-            if (events[i].events & EPOLLIN) {
+            if ((rev & POLLHUP) && !(rev & POLLIN) && !c.want_write) {
+                close_conn(fd);
+                continue;
+            }
+            if ((rev & POLLIN) && !c.want_write) {
                 char buf[4096];
+                bool eof_or_err = false;
                 while (true) {
                     ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
                     if (n > 0) c.in_buf.append(buf, static_cast<size_t>(n));
-                    else if (n == 0) { close_conn(fd); break; }
-                    else { break; }
+                    else if (n == 0) { eof_or_err = true; break; }
+                    else {
+                        if (errno != EAGAIN && errno != EWOULDBLOCK) eof_or_err = true;
+                        break;
+                    }
                 }
-                if (!conns.contains(fd)) continue;
 
                 size_t hdr_end = c.in_buf.find("\r\n\r\n");
                 if (hdr_end != std::string::npos) {
@@ -247,15 +260,14 @@ void RemoteApi::serve_loop() {
                         res << "\r\n" << payload;
                         c.out_buf = res.str();
                         c.out_off = 0;
-
-                        epoll_event wev {};
-                        wev.events = EPOLLOUT;
-                        wev.data.fd = fd;
-                        ::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &wev);
+                        c.want_write = true;
                     }
+                } else if (eof_or_err) {
+                    close_conn(fd);
+                    continue;
                 }
             }
-            if (conns.contains(fd) && (events[i].events & EPOLLOUT)) {
+            if (conns.contains(fd) && c.want_write) {
                 while (c.out_off < c.out_buf.size()) {
                     ssize_t w = ::send(fd, c.out_buf.data() + c.out_off, c.out_buf.size() - c.out_off, 0);
                     if (w > 0) c.out_off += static_cast<size_t>(w);

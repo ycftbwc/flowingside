@@ -166,6 +166,7 @@ std::string Config::sample_toml() {
 # All speed, protocol, caching, and disk I/O settings use unconfigurable max-speed defaults.
 
 [shutdown]
+# Linux default: "systemctl poweroff" | BSD default: "shutdown -p now"
 command = "systemctl poweroff"
 
 [remote]

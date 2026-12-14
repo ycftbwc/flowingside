@@ -2,14 +2,17 @@
 #include "common.hpp"
 #include "disk_writer.hpp"
 
+#include <arpa/inet.h>
 #include <libssh2.h>
 #include <libssh2_sftp.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>

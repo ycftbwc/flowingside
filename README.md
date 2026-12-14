@@ -23,16 +23,25 @@ Designed around speed-first unconfigurable defaults, aggressive SQLite WAL cachi
   - Aggressive SQLite WAL cache (`cache.db`) for torrent metadata, fast-resume, peers, trackers, URL headers, host capabilities, and stream manifests.
   - Minimal `config.toml` **only** for `[shutdown]`, `[remote]` (Basic/Bearer HTTP JSON API), and `[auto_download]` (`inotify` `.torrent` watch directories + RSS/Atom feed polling).
 
+## Supported Operating Systems & Prebuilt Releases
+
+Prebuilt binaries (verified via unit + E2E tests in GitHub Actions) are published on [GitHub Releases](https://github.com/ycftbwc/flowingside/releases) for:
+- **Linux**: Ubuntu (`x86_64`, `arm64`), Debian (`x86_64`), Fedora (`x86_64`), Arch Linux (`x86_64`), openSUSE Tumbleweed (`x86_64`), Alpine Linux (`x86_64` musl)
+- **BSD**: FreeBSD (`amd64`), OpenBSD (`amd64`), NetBSD (`amd64`)
+
 ## Build & Test
 
-System dependencies: `g++` (C++23), `libtorrent-rasterbar`, `boost`, `libcurl`, `libssh2`, `sqlite3`, `liburing`, `pugixml`, `openssl`, `zlib`, `zstd`, `ffmpeg`.
+System dependencies: C++23 compiler (`g++` or `clang++`), `pkg-config`/`pkgconf`, `libtorrent-rasterbar`, `boost`, `libcurl`, `libssh2`, `sqlite3`, `pugixml`, `openssl`, `zlib`, `zstd`, `ffmpeg`, and `liburing` (optional on Linux).
 
 ```bash
 # Incremental parallel build -> build/flowingside
 python3 build.py
 
-# Optimized native release build
+# Portable optimized release build (-O3)
 python3 build.py --release
+
+# CPU-native release build (-O3 -march=native)
+python3 build.py --native
 
 # Build & run C++ unit tests
 python3 build.py --test

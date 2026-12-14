@@ -10,6 +10,7 @@
 #include <chrono>
 #include <filesystem>
 #include <sstream>
+#include <thread>
 
 namespace fs_app {
 

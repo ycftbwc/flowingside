@@ -20,7 +20,11 @@ struct RssFeedRule {
 
 struct Config {
     struct {
+#if defined(__linux__)
         std::string command = "systemctl poweroff";
+#else
+        std::string command = "shutdown -p now";
+#endif
     } shutdown;
 
     struct {

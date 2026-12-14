@@ -12,12 +12,11 @@ permissions:
   contents: read
 
 jobs:
-  ubuntu:
-    name: Build & Test (Ubuntu)
-    runs-on: ubuntu-latest
+  ubuntu-x86_64:
+    name: Build & Test (Ubuntu x86_64)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -27,22 +26,102 @@ jobs:
             libcurl4-openssl-dev libssh2-1-dev libsqlite3-dev \
             liburing-dev libpugixml-dev libssl-dev \
             zlib1g-dev libzstd-dev ffmpeg python3-libtorrent
-
       - name: Build and run unit tests
         run: python3 build.py --release --test -j4
-
       - name: Run E2E test suite
         run: python3 tests/test_e2e.py
-
       - name: Package binary
         run: |
           cp build/flowingside build/flowingside-linux-x86_64-ubuntu
           strip build/flowingside-linux-x86_64-ubuntu
-
       - uses: actions/upload-artifact@v4
         with:
           name: flowingside-linux-x86_64-ubuntu
           path: build/flowingside-linux-x86_64-ubuntu
+
+  ubuntu-arm64:
+    name: Build & Test (Ubuntu arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ pkg-config \
+            libtorrent-rasterbar-dev libboost-dev \
+            libcurl4-openssl-dev libssh2-1-dev libsqlite3-dev \
+            liburing-dev libpugixml-dev libssl-dev \
+            zlib1g-dev libzstd-dev ffmpeg python3-libtorrent
+      - name: Build and run unit tests
+        run: python3 build.py --release --test -j4
+      - name: Run E2E test suite
+        run: python3 tests/test_e2e.py
+      - name: Package binary
+        run: |
+          cp build/flowingside build/flowingside-linux-arm64-ubuntu
+          strip build/flowingside-linux-arm64-ubuntu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowingside-linux-arm64-ubuntu
+          path: build/flowingside-linux-arm64-ubuntu
+
+  debian:
+    name: Build & Test (Debian)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            g++ pkg-config binutils \
+            libtorrent-rasterbar-dev libboost-dev \
+            libcurl4-openssl-dev libssh2-1-dev libsqlite3-dev \
+            liburing-dev libpugixml-dev libssl-dev \
+            zlib1g-dev libzstd-dev ffmpeg python3 python3-libtorrent
+      - name: Build and run unit tests
+        run: python3 build.py --release --test -j4
+      - name: Run E2E test suite
+        run: python3 tests/test_e2e.py
+      - name: Package binary
+        run: |
+          cp build/flowingside build/flowingside-linux-x86_64-debian
+          strip build/flowingside-linux-x86_64-debian
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowingside-linux-x86_64-debian
+          path: build/flowingside-linux-x86_64-debian
+
+  fedora:
+    name: Build & Test (Fedora)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc-c++ pkgconf-pkg-config binutils \
+            rb_libtorrent-devel boost-devel \
+            libcurl-devel libssh2-devel sqlite-devel \
+            liburing-devel pugixml-devel openssl-devel \
+            zlib-devel libzstd-devel python3 ffmpeg-free
+      - name: Build and run unit tests
+        run: python3 build.py --release --test -j4
+      - name: Run E2E test suite
+        run: python3 tests/test_e2e.py
+      - name: Package binary
+        run: |
+          cp build/flowingside build/flowingside-linux-x86_64-fedora
+          strip build/flowingside-linux-x86_64-fedora
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowingside-linux-x86_64-fedora
+          path: build/flowingside-linux-x86_64-fedora
 
   arch:
     name: Build & Test (Arch Linux)
@@ -51,7 +130,6 @@ jobs:
       image: archlinux:base-devel
     steps:
       - uses: actions/checkout@v4
-
       - name: Install dependencies
         run: |
           pacman -Syu --noconfirm --needed \
@@ -59,27 +137,155 @@ jobs:
             libtorrent-rasterbar boost \
             curl libssh2 sqlite liburing pugixml \
             openssl zlib zstd ffmpeg python
-
       - name: Build and run unit tests
         run: python3 build.py --release --test -j4
-
       - name: Run E2E test suite
         run: python3 tests/test_e2e.py
-
       - name: Package binary
         run: |
           cp build/flowingside build/flowingside-linux-x86_64-arch
           strip build/flowingside-linux-x86_64-arch
-
       - uses: actions/upload-artifact@v4
         with:
           name: flowingside-linux-x86_64-arch
           path: build/flowingside-linux-x86_64-arch
 
+  opensuse:
+    name: Build & Test (openSUSE Tumbleweed)
+    runs-on: ubuntu-latest
+    container:
+      image: opensuse/tumbleweed
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          zypper --non-interactive refresh
+          zypper --non-interactive install --no-recommends \
+            gcc-c++ pkgconf-pkg-config binutils \
+            libtorrent-rasterbar-devel boost-devel \
+            libcurl-devel libssh2-devel sqlite3-devel \
+            liburing-devel pugixml-devel libopenssl-devel \
+            zlib-devel libzstd-devel python3 ffmpeg
+      - name: Build and run unit tests
+        run: python3 build.py --release --test -j4
+      - name: Run E2E test suite
+        run: python3 tests/test_e2e.py
+      - name: Package binary
+        run: |
+          cp build/flowingside build/flowingside-linux-x86_64-opensuse
+          strip build/flowingside-linux-x86_64-opensuse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowingside-linux-x86_64-opensuse
+          path: build/flowingside-linux-x86_64-opensuse
+
+  alpine:
+    name: Build & Test (Alpine musl)
+    runs-on: ubuntu-latest
+    container:
+      image: alpine:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          apk add --no-cache \
+            g++ pkgconf binutils \
+            libtorrent-rasterbar-dev boost-dev \
+            curl-dev libssh2-dev sqlite-dev \
+            liburing-dev pugixml-dev openssl-dev \
+            zlib-dev zstd-dev ffmpeg python3 py3-libtorrent-rasterbar
+      - name: Build and run unit tests
+        run: python3 build.py --release --test -j4
+      - name: Run E2E test suite
+        run: python3 tests/test_e2e.py
+      - name: Package binary
+        run: |
+          cp build/flowingside build/flowingside-linux-x86_64-alpine-musl
+          strip build/flowingside-linux-x86_64-alpine-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowingside-linux-x86_64-alpine-musl
+          path: build/flowingside-linux-x86_64-alpine-musl
+
+  freebsd:
+    name: Build & Test (FreeBSD amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.2'
+          prepare: |
+            pkg install -y pkgconf libtorrent-rasterbar boost-libs curl libssh2 sqlite3 pugixml zstd ffmpeg python3
+          run: |
+            python3 build.py --release --test -j2
+            python3 tests/test_e2e.py
+            cp build/flowingside build/flowingside-freebsd-amd64
+            strip build/flowingside-freebsd-amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowingside-freebsd-amd64
+          path: build/flowingside-freebsd-amd64
+
+  openbsd:
+    name: Build & Test (OpenBSD amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test in OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          prepare: |
+            pkg_add pkgconf libtorrent-rasterbar boost curl libssh2 sqlite3 pugixml zstd ffmpeg python3
+          run: |
+            python3 build.py --release --test -j2
+            python3 tests/test_e2e.py
+            cp build/flowingside build/flowingside-openbsd-amd64
+            strip build/flowingside-openbsd-amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowingside-openbsd-amd64
+          path: build/flowingside-openbsd-amd64
+
+  netbsd:
+    name: Build & Test (NetBSD amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test in NetBSD VM
+        uses: vmactions/netbsd-vm@v1
+        with:
+          prepare: |
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
+            pkgin -y update
+            pkgin -y install pkgconf clang libtorrent-rasterbar boost-headers boost-libs curl libssh2 sqlite3 pugixml zstd ffmpeg python312
+          run: |
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
+            PY=$(command -v python3 || ls /usr/pkg/bin/python3.* | head -n1)
+            CXX=clang++ $PY build.py --release --test -j2
+            $PY tests/test_e2e.py
+            cp build/flowingside build/flowingside-netbsd-amd64
+            strip build/flowingside-netbsd-amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowingside-netbsd-amd64
+          path: build/flowingside-netbsd-amd64
+
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ubuntu, arch]
+    needs:
+      - ubuntu-x86_64
+      - ubuntu-arm64
+      - debian
+      - fedora
+      - arch
+      - opensuse
+      - alpine
+      - freebsd
+      - openbsd
+      - netbsd
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -92,8 +298,8 @@ jobs:
       - name: Prepare checksums
         run: |
           cd dist
-          chmod +x flowingside-linux-x86_64-*
-          sha256sum flowingside-linux-x86_64-* > SHA256SUMS.txt
+          chmod +x flowingside-*
+          sha256sum flowingside-* > SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
         with:

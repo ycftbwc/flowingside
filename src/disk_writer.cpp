@@ -1,7 +1,9 @@
 #include "disk_writer.hpp"
 
 #include <fcntl.h>
+#ifdef FLOWINGSIDE_HAVE_URING
 #include <liburing.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -12,9 +14,11 @@ namespace fs_app {
 
 DiskWriter::DiskWriter() = default;
 
+#ifdef FLOWINGSIDE_HAVE_URING
 void DiskWriter::RingDeleter::operator()(io_uring* r) const {
     delete r;
 }
+#endif
 
 DiskWriter::~DiskWriter() {
     std::string ignored;
@@ -39,8 +43,13 @@ bool DiskWriter::open(const std::filesystem::path& path, uint64_t total_size, bo
     path_ = path;
 
     if (total_size > 0) {
-        if (::fallocate(fd_, 0, 0, static_cast<off_t>(total_size)) != 0) {
-            // Fallback to ftruncate on filesystems without fallocate support
+        bool allocated = false;
+#if defined(__linux__)
+        allocated = (::fallocate(fd_, 0, 0, static_cast<off_t>(total_size)) == 0);
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+        allocated = (::posix_fallocate(fd_, 0, static_cast<off_t>(total_size)) == 0);
+#endif
+        if (!allocated) {
             struct stat st {};
             if (::fstat(fd_, &st) == 0 && static_cast<uint64_t>(st.st_size) < total_size) {
                 if (::ftruncate(fd_, static_cast<off_t>(total_size)) != 0) {
@@ -53,6 +62,7 @@ bool DiskWriter::open(const std::filesystem::path& path, uint64_t total_size, bo
         }
     }
 
+#ifdef FLOWINGSIDE_HAVE_URING
     ring_.reset(new io_uring());
     if (::io_uring_queue_init(64, ring_.get(), 0) == 0) {
         uring_ok_ = true;
@@ -60,13 +70,20 @@ bool DiskWriter::open(const std::filesystem::path& path, uint64_t total_size, bo
         ring_.reset();
         uring_ok_ = false;
     }
+#else
+    uring_ok_ = false;
+#endif
     return true;
 }
 
 bool DiskWriter::preallocate(uint64_t total_size) {
     std::lock_guard<std::mutex> lk(mu_);
     if (fd_ < 0 || total_size == 0) return false;
+#if defined(__linux__)
     if (::fallocate(fd_, FALLOC_FL_KEEP_SIZE, 0, static_cast<off_t>(total_size)) == 0) return true;
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+    if (::posix_fallocate(fd_, 0, static_cast<off_t>(total_size)) == 0) return true;
+#endif
     struct stat st {};
     if (::fstat(fd_, &st) == 0 && static_cast<uint64_t>(st.st_size) < total_size) {
         return ::ftruncate(fd_, static_cast<off_t>(total_size)) == 0;
@@ -75,6 +92,7 @@ bool DiskWriter::preallocate(uint64_t total_size) {
 }
 
 bool DiskWriter::drain_cqes_locked(bool wait_all, std::string& err) {
+#ifdef FLOWINGSIDE_HAVE_URING
     if (!uring_ok_ || !ring_) return true;
     while (in_flight_ > 0) {
         struct io_uring_cqe* cqe = nullptr;
@@ -90,7 +108,6 @@ bool DiskWriter::drain_cqes_locked(bool wait_all, std::string& err) {
         ::io_uring_cqe_seen(ring_.get(), cqe);
         --in_flight_;
 
-        // Reclaim buffer and verify full write
         std::unique_ptr<PendingBuf> owned;
         for (auto it = inflight_bufs_.begin(); it != inflight_bufs_.end(); ++it) {
             if (it->get() == raw_ptr) {
@@ -104,7 +121,6 @@ bool DiskWriter::drain_cqes_locked(bool wait_all, std::string& err) {
             return false;
         }
         if (owned && static_cast<size_t>(res) < owned->data.size()) {
-            // Short write fallback via pwrite
             size_t done = static_cast<size_t>(res);
             while (done < owned->data.size()) {
                 ssize_t w = ::pwrite(fd_, owned->data.data() + done, owned->data.size() - done,
@@ -118,57 +134,56 @@ bool DiskWriter::drain_cqes_locked(bool wait_all, std::string& err) {
             }
         }
     }
+#else
+    (void)wait_all;
+    (void)err;
+#endif
     return true;
 }
 
 bool DiskWriter::submit_buf_locked(std::unique_ptr<PendingBuf> buf, std::string& err) {
     if (!buf || buf->data.empty()) return true;
-    if (!uring_ok_ || !ring_) {
-        size_t done = 0;
-        while (done < buf->data.size()) {
-            ssize_t w = ::pwrite(fd_, buf->data.data() + done, buf->data.size() - done,
-                                 static_cast<off_t>(buf->offset + done));
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                err = std::string("pwrite failed: ") + std::strerror(errno);
-                return false;
-            }
-            done += static_cast<size_t>(w);
+#ifdef FLOWINGSIDE_HAVE_URING
+    if (uring_ok_ && ring_) {
+        if (!drain_cqes_locked(false, err)) return false;
+        while (in_flight_ >= kMaxInFlight) {
+            if (!drain_cqes_locked(true, err)) return false;
         }
-        return true;
-    }
 
-    if (!drain_cqes_locked(false, err)) return false;
-    while (in_flight_ >= kMaxInFlight) {
-        if (!drain_cqes_locked(true, err)) return false;
-    }
-
-    struct io_uring_sqe* sqe = ::io_uring_get_sqe(ring_.get());
-    if (!sqe) {
-        ::io_uring_submit(ring_.get());
-        if (!drain_cqes_locked(true, err)) return false;
-        sqe = ::io_uring_get_sqe(ring_.get());
-    }
-    if (!sqe) {
-        // Fallback synchronously
+        struct io_uring_sqe* sqe = ::io_uring_get_sqe(ring_.get());
+        if (!sqe) {
+            ::io_uring_submit(ring_.get());
+            if (!drain_cqes_locked(true, err)) return false;
+            sqe = ::io_uring_get_sqe(ring_.get());
+        }
+        if (sqe) {
+            PendingBuf* raw = buf.get();
+            ::io_uring_prep_write(sqe, fd_, raw->data.data(), static_cast<unsigned>(raw->data.size()),
+                                  raw->offset);
+            ::io_uring_sqe_set_data(sqe, raw);
+            inflight_bufs_.push_back(std::move(buf));
+            int submitted = ::io_uring_submit(ring_.get());
+            if (submitted >= 0) {
+                ++in_flight_;
+                return true;
+            }
+            buf = std::move(inflight_bufs_.back());
+            inflight_bufs_.pop_back();
+        }
         uring_ok_ = false;
-        return submit_buf_locked(std::move(buf), err);
     }
-
-    PendingBuf* raw = buf.get();
-    ::io_uring_prep_write(sqe, fd_, raw->data.data(), static_cast<unsigned>(raw->data.size()),
-                          raw->offset);
-    ::io_uring_sqe_set_data(sqe, raw);
-    inflight_bufs_.push_back(std::move(buf));
-    int submitted = ::io_uring_submit(ring_.get());
-    if (submitted < 0) {
-        // Fallback to pwrite if kernel blocks io_uring write
-        auto failed = std::move(inflight_bufs_.back());
-        inflight_bufs_.pop_back();
-        uring_ok_ = false;
-        return submit_buf_locked(std::move(failed), err);
+#endif
+    size_t done = 0;
+    while (done < buf->data.size()) {
+        ssize_t w = ::pwrite(fd_, buf->data.data() + done, buf->data.size() - done,
+                             static_cast<off_t>(buf->offset + done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            err = std::string("pwrite failed: ") + std::strerror(errno);
+            return false;
+        }
+        done += static_cast<size_t>(w);
     }
-    ++in_flight_;
     return true;
 }
 
@@ -223,10 +238,12 @@ bool DiskWriter::close(std::string& err) {
     if (fd_ < 0) return true;
     bool ok = flush_coalesce_locked(err);
     if (ok) ok = drain_cqes_locked(true, err);
+#ifdef FLOWINGSIDE_HAVE_URING
     if (ring_) {
         ::io_uring_queue_exit(ring_.get());
         ring_.reset();
     }
+#endif
     uring_ok_ = false;
     if (ok) ::fsync(fd_);
     ::close(fd_);

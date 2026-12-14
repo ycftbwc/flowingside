@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -183,10 +184,10 @@ bool run_ffmpeg_remux(const std::vector<std::string>& args, std::string& err) {
     }
     if (pid == 0) {
         std::vector<char*> c_args;
-        c_args.push_back(const_cast<char*>("/usr/bin/ffmpeg"));
+        c_args.push_back(const_cast<char*>("ffmpeg"));
         for (const auto& a : args) c_args.push_back(const_cast<char*>(a.c_str()));
         c_args.push_back(nullptr);
-        ::execv("/usr/bin/ffmpeg", c_args.data());
+        ::execvp("ffmpeg", c_args.data());
         ::_exit(127);
     }
     int status = 0;

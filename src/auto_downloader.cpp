@@ -2,12 +2,15 @@
 #include "common.hpp"
 
 #include <pugixml.hpp>
+#ifdef __linux__
 #include <sys/inotify.h>
+#endif
 #include <unistd.h>
 
 #include <chrono>
 #include <filesystem>
 #include <regex>
+#include <thread>
 
 namespace fs_app {
 
@@ -125,6 +128,7 @@ void AutoDownloader::poll_rss_feeds() {
 }
 
 void AutoDownloader::run_loop() {
+#ifdef __linux__
     int inotify_fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inotify_fd >= 0) {
         for (const auto& rule : cfg_.auto_download.watch_dirs) {
@@ -134,12 +138,16 @@ void AutoDownloader::run_loop() {
             }
         }
     }
+#else
+    int inotify_fd = -1;
+#endif
 
     scan_watch_dirs();
     poll_rss_feeds();
     initial_done_.store(true);
 
     auto last_poll = std::chrono::steady_clock::now();
+    auto last_watch_poll = last_poll;
     char ev_buf[4096];
 
     while (running_.load()) {
@@ -148,11 +156,15 @@ void AutoDownloader::run_loop() {
             ssize_t n = ::read(inotify_fd, ev_buf, sizeof(ev_buf));
             if (n > 0) fs_event = true;
         }
+        auto now = std::chrono::steady_clock::now();
         if (fs_event) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             scan_watch_dirs();
+        } else if (inotify_fd < 0 &&
+                   std::chrono::duration_cast<std::chrono::seconds>(now - last_watch_poll).count() >= 2) {
+            scan_watch_dirs();
+            last_watch_poll = now;
         }
-        auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_poll).count() >=
             cfg_.auto_download.poll_interval_seconds) {
             scan_watch_dirs();

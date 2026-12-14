@@ -13,6 +13,10 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#if defined(__FreeBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 
 #include <chrono>
@@ -48,22 +52,57 @@ Time format: 24h, 1w, 30m, 1d12h, 3600 (seconds), or 0/finish (for --shutdown on
 )";
 }
 
-std::string get_self_exe_path() {
+std::string get_self_exe_path(const char* argv0) {
     char buf[4096];
+#if defined(__linux__)
     ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
         buf[n] = '\0';
         return std::string(buf);
     }
+#elif defined(__FreeBSD__)
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+    size_t len = sizeof(buf);
+    if (::sysctl(mib, 4, buf, &len, nullptr, 0) == 0 && len > 1) {
+        buf[std::min(len, sizeof(buf) - 1)] = '\0';
+        return std::string(buf);
+    }
+#elif defined(__NetBSD__)
+    ssize_t n = ::readlink("/proc/curproc/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return std::string(buf);
+    }
+#endif
+    (void)buf;
+    if (argv0 && *argv0) {
+        std::string a(argv0);
+        std::error_code ec;
+        if (a.find('/') != std::string::npos) {
+            auto p = std::filesystem::weakly_canonical(a, ec);
+            if (!ec && std::filesystem::exists(p, ec)) return p.string();
+            return a;
+        }
+        if (const char* path_env = std::getenv("PATH")) {
+            std::stringstream ss(path_env);
+            std::string dir;
+            while (std::getline(ss, dir, ':')) {
+                if (dir.empty()) continue;
+                auto cand = std::filesystem::path(dir) / a;
+                if (std::filesystem::exists(cand, ec)) return cand.string();
+            }
+        }
+        return a;
+    }
     return "flowingside";
 }
 
-bool spawn_detached_daemon() {
+bool spawn_detached_daemon(const char* argv0) {
     ensure_app_dirs();
     auto sock = runtime_dir() / "daemon.sock";
     if (IpcClient::is_daemon_reachable(sock)) return true;
 
-    std::string exe = get_self_exe_path();
+    std::string exe = get_self_exe_path(argv0);
     pid_t pid = ::fork();
     if (pid < 0) return false;
     if (pid == 0) {
@@ -80,6 +119,7 @@ bool spawn_detached_daemon() {
             if (devnull > 2) ::close(devnull);
         }
         ::execl(exe.c_str(), exe.c_str(), "--daemon", nullptr);
+        ::execlp("flowingside", "flowingside", "--daemon", nullptr);
         ::_exit(127);
     }
 
@@ -230,7 +270,7 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "start") {
-        if (!spawn_detached_daemon()) {
+        if (!spawn_detached_daemon(argv[0])) {
             std::cerr << "Failed to start flowingside daemon\n";
             return 1;
         }
@@ -314,7 +354,7 @@ int main(int argc, char** argv) {
         }
         req["sources"] = std::move(sources);
 
-        if (!spawn_detached_daemon()) {
+        if (!spawn_detached_daemon(argv[0])) {
             std::cerr << "Failed to start flowingside daemon\n";
             return 1;
         }
@@ -492,7 +532,7 @@ int main(int argc, char** argv) {
         req["ids"] = std::move(ids);
 
         if (cmd == "resume" && !IpcClient::is_daemon_reachable(sock)) {
-            spawn_detached_daemon();
+            spawn_detached_daemon(argv[0]);
         }
         if (IpcClient::is_daemon_reachable(sock)) {
             Json resp;

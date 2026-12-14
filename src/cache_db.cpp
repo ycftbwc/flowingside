@@ -4,6 +4,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <climits>
 #include <stdexcept>
 
 namespace fs_app {

@@ -7,7 +7,9 @@
 #include <mutex>
 #include <vector>
 
+#ifdef FLOWINGSIDE_HAVE_URING
 struct io_uring;
+#endif
 
 namespace fs_app {
 
@@ -44,14 +46,16 @@ private:
         uint64_t offset = 0;
     };
 
+#ifdef FLOWINGSIDE_HAVE_URING
     struct RingDeleter {
         void operator()(io_uring* r) const;
     };
+    std::unique_ptr<io_uring, RingDeleter> ring_;
+    int in_flight_ = 0;
+#endif
     int fd_ = -1;
     std::filesystem::path path_;
     bool uring_ok_ = false;
-    std::unique_ptr<io_uring, RingDeleter> ring_;
-    int in_flight_ = 0;
     std::vector<std::unique_ptr<PendingBuf>> inflight_bufs_;
 
     // Write coalescing buffer
