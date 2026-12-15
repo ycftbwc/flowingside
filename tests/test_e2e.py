@@ -179,29 +179,30 @@ def test_2_http_segmented_and_dir_rules(home: Path, work: Path):
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
-        # 2a: Default location (CWD/<name>/<file>)
+        # 2a: Default location (single file -> CWD/<file>, NO wrapper directory)
         cwd_dir = work / "cwd_dl"
         cwd_dir.mkdir(parents=True, exist_ok=True)
         t0 = time.monotonic()
         run_cli(["add", f"http://127.0.0.1:{port}/bigfile.bin"], env, cwd_dir)
         assert time.monotonic() - t0 < 5.0, "add blocked terminal"
 
-        out1 = cwd_dir / "bigfile.bin" / "bigfile.bin"
-        wait_for(lambda: out1.exists() and hashlib.sha256(out1.read_bytes()).hexdigest() == expected_sha,
+        out1 = cwd_dir / "bigfile.bin"
+        wait_for(lambda: out1.is_file() and hashlib.sha256(out1.read_bytes()).hexdigest() == expected_sha,
                  timeout=15.0, desc="HTTP segmented default-dir download")
         assert len(range_hits) >= 2, f"Expected multi-range segmented requests, got {range_hits}"
 
-        # 2b: Explicit --location and --filename
+        # 2b: Explicit --location and --filename (single file directly inside custom_loc)
         custom_loc = work / "custom_loc"
         custom_loc.mkdir(parents=True, exist_ok=True)
         run_cli(["add", f"http://127.0.0.1:{port}/bigfile.bin", "--location", str(custom_loc), "--filename", "renamed.dat"], env, work)
-        out2 = custom_loc / "bigfile.bin" / "renamed.dat"
-        wait_for(lambda: out2.exists() and hashlib.sha256(out2.read_bytes()).hexdigest() == expected_sha,
+        out2 = custom_loc / "renamed.dat"
+        wait_for(lambda: out2.is_file() and hashlib.sha256(out2.read_bytes()).hexdigest() == expected_sha,
                  timeout=15.0, desc="HTTP segmented custom location & filename")
+        assert not (custom_loc / "bigfile.bin").exists()
 
         # Wait for daemon auto-exit
         wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=8.0, desc="auto-exit after HTTP downloads")
-        print(f"[PASS] E2E 2: HTTP segmented download ({len(range_hits)} range reqs) & directory/filename rules")
+        print(f"[PASS] E2E 2: HTTP segmented download ({len(range_hits)} range reqs) & single-file direct-dir/filename rules")
     finally:
         srv.shutdown()
         srv.server_close()
@@ -235,12 +236,12 @@ def test_3_pause_resume_and_info_cache(home: Path, work: Path):
         assert tmap[tid]["status"] == "paused", f"Expected paused, got {tmap[tid]}"
 
         run_cli(["resume", str(tid)], env, work)
-        out_f = dl_dir / "slow.bin" / "slow.bin"
+        out_f = dl_dir / "slow.bin"
         wait_for(lambda: (
             json.loads(run_cli(["tasks", "--json"], env, work).stdout)["tasks"]
         ) and any(x["id"] == tid and x["status"] == "completed" for x in json.loads(run_cli(["tasks", "--json"], env, work).stdout)["tasks"]),
                  timeout=20.0, desc="resumed download completion")
-        assert hashlib.sha256(out_f.read_bytes()).hexdigest() == expected_sha
+        assert out_f.is_file() and hashlib.sha256(out_f.read_bytes()).hexdigest() == expected_sha
         wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=8.0, desc="auto-exit after resume")
         print("[PASS] E2E 3: pause/resume & info aggressive caching")
     finally:
@@ -352,11 +353,13 @@ def test_4_hls_aes128_and_dash(home: Path, work: Path):
         run_cli(["add", f"http://127.0.0.1:{port}/hls/playlist.m3u8", "--location", str(out_dir), "--filename", "hls_out.mp4"], env, work)
         run_cli(["add", f"http://127.0.0.1:{port}/dash/manifest.mpd", "--location", str(out_dir), "--filename", "dash_out.mp4"], env, work)
 
-        hls_out = out_dir / "playlist.m3u8" / "hls_out.mp4"
-        dash_out = out_dir / "manifest.mpd" / "dash_out.mp4"
+        hls_out = out_dir / "hls_out.mp4"
+        dash_out = out_dir / "dash_out.mp4"
 
-        wait_for(lambda: hls_out.exists() and dash_out.exists() and not (home / "run" / "daemon.sock").exists(),
+        wait_for(lambda: hls_out.is_file() and dash_out.is_file() and not (home / "run" / "daemon.sock").exists(),
                  timeout=25.0, desc="HLS + DASH remuxed downloads and auto-exit")
+        assert not (out_dir / "playlist.m3u8").exists() and not (out_dir / "manifest.mpd").exists()
+        assert not any(p.name.startswith(".flowingside_tmp_") for p in out_dir.iterdir())
 
         for mp4 in (hls_out, dash_out):
             probe = subprocess.run(
@@ -459,7 +462,7 @@ def test_5_bittorrent_v1_v2_hybrid_and_selective(home: Path, work: Path):
     conn.close()
 
     add_res = json.loads(run_cli([
-        "add", str(t_hyb), "--location", str(dl_dir), "--files", "keep.bin", "--json"
+        "add", str(t_hyb), "--location", str(dl_dir), "--files", "!skip.bin", "--json"
     ], env, work).stdout)
     tid = add_res["created_ids"][0]
 
@@ -476,7 +479,7 @@ def test_5_bittorrent_v1_v2_hybrid_and_selective(home: Path, work: Path):
     dl_skip = dl_dir / "PackBundle" / "skip.bin"
     try:
         wait_for(lambda: dl_keep.exists() and hashlib.sha256(dl_keep.read_bytes()).hexdigest() == sha0,
-                 timeout=25.0, desc="BitTorrent hybrid selective file download")
+                 timeout=25.0, desc="BitTorrent hybrid selective exclusion download")
     except AssertionError:
         log_p = home / "state" / "daemon.log"
         log_txt = log_p.read_text()[-1500:] if log_p.exists() else "<no log>"
@@ -486,10 +489,57 @@ def test_5_bittorrent_v1_v2_hybrid_and_selective(home: Path, work: Path):
             f"BT download timed out (tid={tid}). tasks={t_out} seeder=(state={s_st.state}, peers={s_st.num_peers}, err={s_st.errc}) daemon.log:\n{log_txt}"
         )
 
-    assert not dl_skip.exists() or dl_skip.stat().st_size == 0, "Unselected skip.bin should not be downloaded"
+    assert not dl_skip.exists() or dl_skip.stat().st_size == 0, "Excluded skip.bin should not be downloaded"
+
+    # Also verify single-file torrent saves directly as <dl_dir>/solo.bin (NO wrapper folder)
+    solo_data = os.urandom(64 * 1024)
+    solo_sha = hashlib.sha256(solo_data).hexdigest()
+    solo_src = seed_root / "solo.bin"
+    solo_src.write_bytes(solo_data)
+    fs_solo = lt.file_storage()
+    lt.add_files(fs_solo, str(solo_src))
+    ct_solo = lt.create_torrent(fs_solo, piece_size=16384)
+    lt.set_piece_hashes(ct_solo, str(seed_root))
+    t_solo = torrent_dir / "solo.torrent"
+    t_solo.write_bytes(lt.bencode(ct_solo.generate()))
+
+    ti_s = lt.torrent_info(str(t_solo))
+    atp_s = lt.add_torrent_params()
+    atp_s.ti = ti_s
+    atp_s.save_path = str(seed_root)
+    atp_s.flags |= lt.torrent_flags.seed_mode
+    hs_solo = seeder.add_torrent(atp_s)
+    wait_for(lambda: hs_solo.status().is_seeding, timeout=10.0, desc="solo seeder ready")
+
+    ih_s1 = str(ti_s.info_hashes().v1) if ti_s.info_hashes().has_v1() else ""
+    ih_s2 = str(ti_s.info_hashes().v2) if ti_s.info_hashes().has_v2() else ""
+    conn = sqlite3.connect(str(home / "cache" / "cache.db"))
+    for ih in (ih_s1, ih_s2):
+        if ih:
+            conn.execute(
+                "INSERT OR REPLACE INTO discovered_peers(info_hash, ip, port, source, last_seen) VALUES(?, '127.0.0.1', ?, 'test', ?)",
+                (ih, seeder_port, int(time.time())),
+            )
+    conn.commit()
+    conn.close()
+
+    run_cli(["add", str(t_solo), "--location", str(dl_dir), "--json"], env, work)
+    try:
+        st = json.loads(run_cli(["status"], env, work).stdout)
+        fs_port = st.get("torrent_engine", {}).get("listen_port", 0)
+        if fs_port:
+            hs_solo.connect_peer(("127.0.0.1", int(fs_port)))
+    except Exception:
+        pass
+
+    dl_solo = dl_dir / "solo.bin"
+    wait_for(lambda: dl_solo.is_file() and hashlib.sha256(dl_solo.read_bytes()).hexdigest() == solo_sha,
+             timeout=25.0, desc="single-file torrent direct file download")
+    assert not dl_solo.is_dir() and not (dl_dir / "solo.bin" / "solo.bin").exists()
+
     wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=12.0, desc="auto-exit after torrent finish")
     del seeder
-    print("[PASS] E2E 5: BitTorrent v1/v2/hybrid info + loopback selective download")
+    print("[PASS] E2E 5: BitTorrent v1/v2/hybrid info + exclusion selection + single-file direct save")
 
 
 def test_6_tasks_edit_schedule_shutdown_remote_autodl(home: Path, work: Path):
@@ -564,9 +614,9 @@ filter = "1080p"
 
         run_cli(["start"], env, work)
 
-        # Verify RSS downloaded 1080p item and ignored 480p item
-        rss_file = rss_out / "auto.bin" / "auto.bin"
-        wait_for(lambda: rss_file.exists() and hashlib.sha256(rss_file.read_bytes()).hexdigest() == expected_sha,
+        # Verify RSS downloaded 1080p item directly into rss_out/auto.bin and ignored 480p item
+        rss_file = rss_out / "auto.bin"
+        wait_for(lambda: rss_file.is_file() and hashlib.sha256(rss_file.read_bytes()).hexdigest() == expected_sha,
                  timeout=15.0, desc="RSS auto-download")
         assert not (rss_out / "ignored.bin").exists()
 

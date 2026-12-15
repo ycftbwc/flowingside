@@ -298,7 +298,7 @@ void Daemon::launch_task(const TaskRecord& task_in) {
 
         std::optional<std::string> loc_opt;
         if (!task.location.empty()) loc_opt = task.location;
-        std::filesystem::path out_dir = resolve_download_dir(loc_opt, task.caller_cwd, task.name);
+        std::filesystem::path out_dir = resolve_base_dir(loc_opt, task.caller_cwd);
 
         auto on_prog = [this](const DirectProgress& dp) {
             auto cur = db_->get_task(dp.task_id);
@@ -310,6 +310,9 @@ void Daemon::launch_task(const TaskRecord& task_in) {
             upd.speed_bps = dp.speed_bps;
             upd.eta_seconds = dp.eta_seconds;
             upd.error_msg = dp.error_msg;
+            if (!dp.final_filename.empty() && upd.output_filename.empty()) {
+                upd.output_filename = dp.final_filename;
+            }
             if (upd.status == "completed" && upd.finished_at == 0) upd.finished_at = now_unix();
             db_->update_task(upd);
             if (upd.status == "downloading") last_activity_ms_.store(now_ms());
@@ -490,9 +493,28 @@ bool Daemon::remove_single_task(int64_t task_id, bool delete_files) {
         }
         if (delete_files && !cur->location.empty() && cur->location != "-") {
             std::optional<std::string> loc_opt = cur->location;
-            auto dir = resolve_download_dir(loc_opt, cur->caller_cwd, cur->name);
+            auto base_dir = resolve_base_dir(loc_opt, cur->caller_cwd);
             std::error_code ec;
-            std::filesystem::remove_all(dir, ec);
+            std::string fname;
+            if (!cur->output_filename.empty()) {
+                fname = sanitize_name(cur->output_filename);
+            } else if (cur->type == "stream") {
+                std::string bn = sanitize_name(cur->name.empty() ? "stream.mp4" : cur->name);
+                if (!ends_with_icase(bn, ".mp4") && !ends_with_icase(bn, ".mkv")) {
+                    if (ends_with_icase(bn, ".m3u8")) bn.resize(bn.size() - 5);
+                    else if (ends_with_icase(bn, ".mpd")) bn.resize(bn.size() - 4);
+                    bn += ".mp4";
+                }
+                fname = bn;
+            } else if (!cur->name.empty()) {
+                fname = sanitize_name(cur->name);
+            }
+            if (!fname.empty()) {
+                std::filesystem::remove(base_dir / fname, ec);
+            }
+            if (cur->type == "stream") {
+                std::filesystem::remove_all(base_dir / (".flowingside_tmp_" + std::to_string(task_id)), ec);
+            }
         }
     }
     return db_->delete_task(task_id);

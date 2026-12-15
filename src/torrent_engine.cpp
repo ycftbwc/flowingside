@@ -278,7 +278,7 @@ struct TorrentEngine::Impl {
         std::string selected_files;
         std::string location_base;
         std::string info_hash;
-        bool single_file_dir_adjusted = false;
+        std::string output_filename;
         bool completion_reported = false;
     };
 
@@ -359,14 +359,8 @@ void TorrentEngine::Impl::handle_alert(lt::alert* a) {
                 if (!it->second.selected_files.empty()) {
                     apply_selection_to_handle(h, it->second.selected_files);
                 }
-                if (tf->num_files() == 1 && !it->second.single_file_dir_adjusted &&
-                    !it->second.location_base.empty()) {
-                    std::filesystem::path target =
-                        std::filesystem::path(it->second.location_base) / sanitize_name(tf->name());
-                    std::error_code ec;
-                    std::filesystem::create_directories(target, ec);
-                    h.move_storage(target.string());
-                    it->second.single_file_dir_adjusted = true;
+                if (tf->num_files() == 1 && !it->second.output_filename.empty()) {
+                    h.rename_file(lt::file_index_t(0), sanitize_name(it->second.output_filename));
                 }
             }
         }
@@ -815,19 +809,17 @@ bool TorrentEngine::add_task(const TaskRecord& task, std::string& err) {
         }
     }
 
-    // Resolve output directory per TASK.md rules
-    std::string base = !task.location.empty() ? task.location : task.caller_cwd;
-    std::filesystem::path save_path(base);
-    bool single_file_adjusted = false;
-    if (atp.ti && atp.ti->num_files() == 1) {
-        save_path = save_path / sanitize_name(atp.ti->name());
-        single_file_adjusted = true;
-    } else if (!atp.ti) {
-        // For magnets without metadata yet, put in base; metadata_received_alert adjusts if single-file
-    }
+    // Single-file torrents save directly into save_path/<file>; multi-file torrents create save_path/<torrent_name>/
+    std::optional<std::string> loc_opt;
+    if (!task.location.empty()) loc_opt = task.location;
+    std::filesystem::path save_path = resolve_base_dir(loc_opt, task.caller_cwd);
+    std::string base = save_path.string();
     std::error_code fsec;
     std::filesystem::create_directories(save_path, fsec);
     atp.save_path = save_path.string();
+    if (atp.ti && atp.ti->num_files() == 1 && !task.output_filename.empty()) {
+        atp.renamed_files[lt::file_index_t(0)] = sanitize_name(task.output_filename);
+    }
 
     if (task.status == "paused") {
         atp.flags |= lt::torrent_flags::paused;
@@ -865,7 +857,7 @@ bool TorrentEngine::add_task(const TaskRecord& task, std::string& err) {
         info.selected_files = task.selected_files;
         info.location_base = base;
         info.info_hash = ih_hex;
-        info.single_file_dir_adjusted = single_file_adjusted;
+        info.output_filename = task.output_filename;
         impl_->by_handle[h] = info;
         impl_->by_task_id[task.id] = h;
     }

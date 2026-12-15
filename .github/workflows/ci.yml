@@ -34,14 +34,18 @@ jobs:
         run: python3 build.py --release --test -j4
       - name: Run E2E test suite
         run: python3 tests/test_e2e.py
-      - name: Package binary
+      - name: Package binary & .deb
         run: |
+          PKG_VER=$([ "${{ github.ref_type }}" = "tag" ] && echo "${GITHUB_REF_NAME#v}" || echo "0.0.${{ github.run_number }}")
           cp build/flowingside build/flowingside-linux-x86_64-ubuntu
           strip build/flowingside-linux-x86_64-ubuntu
+          sh packaging/build_package.sh deb build/flowingside-linux-x86_64-ubuntu "$PKG_VER" amd64 "build/flowingside_${PKG_VER}_ubuntu2404_amd64.deb"
       - uses: actions/upload-artifact@v4
         with:
           name: flowingside-linux-x86_64-ubuntu
-          path: build/flowingside-linux-x86_64-ubuntu
+          path: |
+            build/flowingside-linux-x86_64-ubuntu
+            build/flowingside_*_ubuntu2404_amd64.deb
 
   ubuntu-arm64:
     name: Build & Test (Ubuntu arm64)
@@ -61,14 +65,18 @@ jobs:
         run: python3 build.py --release --test -j4
       - name: Run E2E test suite
         run: python3 tests/test_e2e.py
-      - name: Package binary
+      - name: Package binary & .deb
         run: |
+          PKG_VER=$([ "${{ github.ref_type }}" = "tag" ] && echo "${GITHUB_REF_NAME#v}" || echo "0.0.${{ github.run_number }}")
           cp build/flowingside build/flowingside-linux-arm64-ubuntu
           strip build/flowingside-linux-arm64-ubuntu
+          sh packaging/build_package.sh deb build/flowingside-linux-arm64-ubuntu "$PKG_VER" arm64 "build/flowingside_${PKG_VER}_ubuntu2404_arm64.deb"
       - uses: actions/upload-artifact@v4
         with:
           name: flowingside-linux-arm64-ubuntu
-          path: build/flowingside-linux-arm64-ubuntu
+          path: |
+            build/flowingside-linux-arm64-ubuntu
+            build/flowingside_*_ubuntu2404_arm64.deb
 
   debian:
     name: Build & Test (Debian)
@@ -90,14 +98,18 @@ jobs:
         run: python3 build.py --release --test -j4
       - name: Run E2E test suite
         run: python3 tests/test_e2e.py
-      - name: Package binary
+      - name: Package binary & .deb
         run: |
+          PKG_VER=$([ "${{ github.ref_type }}" = "tag" ] && echo "${GITHUB_REF_NAME#v}" || echo "0.0.${{ github.run_number }}")
           cp build/flowingside build/flowingside-linux-x86_64-debian
           strip build/flowingside-linux-x86_64-debian
+          sh packaging/build_package.sh deb build/flowingside-linux-x86_64-debian "$PKG_VER" amd64 "build/flowingside_${PKG_VER}_debian13_amd64.deb"
       - uses: actions/upload-artifact@v4
         with:
           name: flowingside-linux-x86_64-debian
-          path: build/flowingside-linux-x86_64-debian
+          path: |
+            build/flowingside-linux-x86_64-debian
+            build/flowingside_*_debian13_amd64.deb
 
   fedora:
     name: Build & Test (Fedora)
@@ -109,7 +121,7 @@ jobs:
       - name: Install dependencies
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            gcc-c++ pkgconf-pkg-config binutils \
+            gcc-c++ pkgconf-pkg-config binutils rpm-build \
             rb_libtorrent-devel boost-devel \
             libcurl-devel libssh2-devel sqlite-devel \
             liburing-devel pugixml-devel openssl-devel \
@@ -118,14 +130,18 @@ jobs:
         run: python3 build.py --release --test -j4
       - name: Run E2E test suite
         run: python3 tests/test_e2e.py
-      - name: Package binary
+      - name: Package binary & .rpm
         run: |
+          PKG_VER=$([ "${{ github.ref_type }}" = "tag" ] && echo "${GITHUB_REF_NAME#v}" || echo "0.0.${{ github.run_number }}")
           cp build/flowingside build/flowingside-linux-x86_64-fedora
           strip build/flowingside-linux-x86_64-fedora
+          sh packaging/build_package.sh rpm-fedora build/flowingside-linux-x86_64-fedora "$PKG_VER" "build/flowingside-${PKG_VER}-1.fedora.x86_64.rpm"
       - uses: actions/upload-artifact@v4
         with:
           name: flowingside-linux-x86_64-fedora
-          path: build/flowingside-linux-x86_64-fedora
+          path: |
+            build/flowingside-linux-x86_64-fedora
+            build/flowingside-*.fedora.x86_64.rpm
 
   arch:
     name: Build & Test (Arch Linux)
@@ -145,14 +161,18 @@ jobs:
         run: python3 build.py --release --test -j4
       - name: Run E2E test suite
         run: python3 tests/test_e2e.py
-      - name: Package binary
+      - name: Package binary & Arch pkg
         run: |
+          PKG_VER=$([ "${{ github.ref_type }}" = "tag" ] && echo "${GITHUB_REF_NAME#v}" || echo "0.0.${{ github.run_number }}")
           cp build/flowingside build/flowingside-linux-x86_64-arch
           strip build/flowingside-linux-x86_64-arch
+          sh packaging/build_package.sh arch build/flowingside-linux-x86_64-arch "$PKG_VER" "build/flowingside-${PKG_VER}-1-x86_64.pkg.tar.zst"
       - uses: actions/upload-artifact@v4
         with:
           name: flowingside-linux-x86_64-arch
-          path: build/flowingside-linux-x86_64-arch
+          path: |
+            build/flowingside-linux-x86_64-arch
+            build/flowingside-*-1-x86_64.pkg.tar.zst
 
   opensuse:
     name: Build & Test (openSUSE Tumbleweed)
@@ -165,7 +185,7 @@ jobs:
         run: |
           zypper --non-interactive refresh
           zypper --non-interactive install --no-recommends \
-            gcc-c++ pkgconf-pkg-config binutils \
+            gcc-c++ pkgconf-pkg-config binutils rpm-build \
             libtorrent-rasterbar-devel boost-devel \
             libcurl-devel libssh2-devel sqlite3-devel \
             liburing-devel pugixml-devel libopenssl-devel \
@@ -174,14 +194,18 @@ jobs:
         run: python3 build.py --release --test -j4
       - name: Run E2E test suite
         run: python3 tests/test_e2e.py
-      - name: Package binary
+      - name: Package binary & .rpm
         run: |
+          PKG_VER=$([ "${{ github.ref_type }}" = "tag" ] && echo "${GITHUB_REF_NAME#v}" || echo "0.0.${{ github.run_number }}")
           cp build/flowingside build/flowingside-linux-x86_64-opensuse
           strip build/flowingside-linux-x86_64-opensuse
+          sh packaging/build_package.sh rpm-opensuse build/flowingside-linux-x86_64-opensuse "$PKG_VER" "build/flowingside-${PKG_VER}-1.opensuse.x86_64.rpm"
       - uses: actions/upload-artifact@v4
         with:
           name: flowingside-linux-x86_64-opensuse
-          path: build/flowingside-linux-x86_64-opensuse
+          path: |
+            build/flowingside-linux-x86_64-opensuse
+            build/flowingside-*.opensuse.x86_64.rpm
 
   alpine:
     name: Build & Test (Alpine musl)
@@ -227,14 +251,18 @@ jobs:
               env ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes pkg install -y pkgconf libtorrent-rasterbar2 boost-libs curl libssh2 sqlite3 pugixml zstd python3
             }
           run: |
+            PKG_VER=$([ "${{ github.ref_type }}" = "tag" ] && echo "${GITHUB_REF_NAME#v}" || echo "0.0.${{ github.run_number }}")
             python3 build.py --release --test -j2
             python3 tests/test_e2e.py
             cp build/flowingside build/flowingside-freebsd-amd64
             strip build/flowingside-freebsd-amd64
+            sh packaging/build_package.sh freebsd-pkg build/flowingside-freebsd-amd64 "$PKG_VER" "build/flowingside-${PKG_VER}-freebsd-amd64.pkg"
       - uses: actions/upload-artifact@v4
         with:
           name: flowingside-freebsd-amd64
-          path: build/flowingside-freebsd-amd64
+          path: |
+            build/flowingside-freebsd-amd64
+            build/flowingside-*-freebsd-amd64.pkg
 
   openbsd:
     name: Build & Test (OpenBSD amd64)
@@ -306,8 +334,10 @@ jobs:
       - name: Prepare checksums
         run: |
           cd dist
-          chmod +x flowingside-*
-          sha256sum flowingside-* > SHA256SUMS.txt
+          for f in flowingside-linux-* flowingside-freebsd-amd64 flowingside-openbsd-amd64 flowingside-netbsd-amd64; do
+            [ -f "$f" ] && chmod +x "$f"
+          done
+          sha256sum flowingside* > SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
         with:

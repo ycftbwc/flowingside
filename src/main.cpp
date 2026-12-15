@@ -49,6 +49,7 @@ Usage:
   flowingside stop
 
 Time format: 24h, 1w, 30m, 1d12h, 3600 (seconds), or 0/finish (for --shutdown on finish).
+File selection (--files): indices/ranges/globs ("0,2-4,*.mkv"), or exclude with ! / ^ ("!*.nfo,!Sample/*").
 )";
 }
 
@@ -184,7 +185,31 @@ void print_info_items(const Json& items_arr) {
         std::cout << "=== " << kind << (item.get("cache_hit").as_bool(false) ? " [cached]" : " [live]") << " ===\n";
         for (const auto& [k, v] : item.as_object()) {
             if (k == "kind" || k == "cache_hit") continue;
-            if (v.is_array() || v.is_object()) {
+            if (k == "files" && v.is_array()) {
+                std::cout << "  files (" << v.as_array().size() << "):\n";
+                for (const auto& f : v.as_array()) {
+                    int64_t idx = f.get("index").as_int(0);
+                    uint64_t sz = static_cast<uint64_t>(std::max<int64_t>(0, f.get("size").as_int(0)));
+                    std::cout << "    [" << idx << "] " << std::setw(10) << std::right << format_bytes(sz)
+                              << "  " << std::left << f.get("path").as_string() << "\n";
+                }
+            } else if ((k == "variants" || k == "tracks") && v.is_array()) {
+                std::cout << "  " << k << " (" << v.as_array().size() << "):\n";
+                for (const auto& t : v.as_array()) {
+                    int64_t idx = t.get("index").as_int(0);
+                    std::string tk = t.get("kind").as_string();
+                    std::string res = t.get("resolution").as_string();
+                    int64_t bw = t.get("bandwidth").as_int(0);
+                    std::string codecs = t.get("codecs").as_string();
+                    std::string lang = t.get("language").as_string();
+                    std::cout << "    [" << idx << "] " << tk;
+                    if (!res.empty()) std::cout << " " << res;
+                    if (bw > 0) std::cout << " " << (bw / 1000) << "kbps";
+                    if (!codecs.empty()) std::cout << " (" << codecs << ")";
+                    if (!lang.empty()) std::cout << " [" << lang << "]";
+                    std::cout << "\n";
+                }
+            } else if (v.is_array() || v.is_object()) {
                 std::cout << "  " << k << ": " << v.dump() << "\n";
             } else if (v.is_string()) {
                 std::cout << "  " << k << ": " << v.as_string() << "\n";

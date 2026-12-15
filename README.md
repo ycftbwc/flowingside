@@ -1,173 +1,178 @@
 # flowingside
 
-An ultra-fast, zero-hassle C++23 CLI download manager supporting BitTorrent (v1, v2, and hybrid), HTTP/HTTPS (HTTP/1.1, HTTP/2, HTTP/3), FTP/FTPS, SFTP, and HLS/DASH streams.
+**A fast, no-fuss command-line download manager for web links, torrents, magnets, SFTP, and video streams.**
 
-Designed around speed-first unconfigurable defaults, aggressive SQLite WAL caching, and non-blocking terminal behavior (automatically detaches and exits when all tasks finish).
+Paste a link or `.torrent`, press Enter, and get your terminal back right away — `flowingside` runs in the background and exits cleanly as soon as your downloads finish.
 
-## Key Features
+## Why flowingside?
 
-- **BitTorrent Engine (`libtorrent-rasterbar 2.x`)**
-  - Supports `.torrent` files, `.torrent` URLs, and `magnet:` URIs (BitTorrent v1, v2 / BEP 52, and hybrid torrents).
-  - Peer discovery: DHT (aggressive lookups + persistent routing table), PEX, LSD, WebTorrent (`STUN`), HTTP/HTTPS/UDP trackers, and Web Seeds.
-  - Automatic tracker list syncing & health scoring from `ngosang/trackerslist`, `XIU2/TrackersListCollection`, and `kris3713/UltimateBTTrackersList` (with `ETag`/`If-Modified-Since` caching).
-  - Transports & NAT: TCP + µTP, IPv4 + IPv6, Protocol Encryption with plaintext fallback, automatic UPnP / NAT-PMP port mapping, and randomized free listening port selection.
-  - Auto-selects `pread_disk_io` (spinning HDD / low RAM) or `mmap_disk_io` (NVMe / high RAM).
-  - Selective file download (`--files` indices/ranges/globs) and fast-resume data caching.
-- **Direct & Stream Engines (`libcurl` + `libssh2` + `io_uring` + `ffmpeg`)**
-  - **HTTP/HTTPS/FTP/FTPS**: shared DNS/SSL session cache (`CURLSH*`), persistent `Alt-Svc` cache, HTTP/3 (`ngtcp2`/`nghttp3`) + HTTP/2 multiplexing, and **IDM-style dynamic work-stealing multi-connection segmentation**.
-  - **SFTP**: native `libssh2` multi-connection segmented downloads with 480 KB pipelined reads and agent/key/password auth.
-  - **HLS & DASH**: master/media `.m3u8` and `.mpd` (`SegmentTemplate`, `SegmentTimeline`, `SegmentList`, `SegmentBase`) parsing, parallel segment downloads, in-process AES-128-CBC decryption, and lossless `ffmpeg -c copy` MP4 remuxing.
-  - **Disk I/O**: `fallocate` preallocation + `io_uring` coalesced async writes (automatic `pwrite` fallback).
-- **Zero-Touch UX & Automation**
-  - Detaches immediately without blocking the terminal and auto-exits when idle.
-  - Aggressive SQLite WAL cache (`cache.db`) for torrent metadata, fast-resume, peers, trackers, URL headers, host capabilities, and stream manifests.
-  - Minimal `config.toml` **only** for `[shutdown]`, `[remote]` (Basic/Bearer HTTP JSON API), and `[auto_download]` (`inotify` `.torrent` watch directories + RSS/Atom feed polling).
+- **Clean folders:** Single files (links, single-file torrents, streams) save directly into your folder without creating an extra wrapper directory. Multi-file torrents automatically group their files inside their own folder.
+- **Pick or skip files:** Preview what's inside any torrent first, then download only what you want or exclude junk like samples and `.nfo` files.
+- **Fast by default:** Multi-connection downloads with resume support, automatic BitTorrent tracker updates, and smart defaults with zero tuning required.
+- **All-in-one:** Handles `http://`, `https://`, `ftp://`, `ftps://`, `sftp://`, `magnet:`, `.torrent` files/URLs, and `.m3u8` / `.mpd` video streams.
+- **Automation built in:** Schedule downloads for later, shut down your PC when everything finishes, watch a folder for `.torrent` files, or follow RSS feeds.
 
-## Installation
+---
 
-Prebuilt stripped release binaries (verified via unit + E2E tests in GitHub Actions) are published on [GitHub Releases](https://github.com/ycftbwc/flowingside/releases/latest):
+## Install
 
-| OS / Distro | Architecture | Release Asset |
-| :--- | :--- | :--- |
-| Ubuntu 24.04+ | `x86_64` | `flowingside-linux-x86_64-ubuntu` |
-| Ubuntu 24.04+ | `arm64` | `flowingside-linux-arm64-ubuntu` |
-| Debian 13 (Trixie)+ | `x86_64` | `flowingside-linux-x86_64-debian` |
-| Fedora | `x86_64` | `flowingside-linux-x86_64-fedora` |
-| Arch Linux | `x86_64` | `flowingside-linux-x86_64-arch` |
-| openSUSE Tumbleweed | `x86_64` | `flowingside-linux-x86_64-opensuse` |
-| Alpine Linux (`musl`) | `x86_64` | `flowingside-linux-x86_64-alpine-musl` |
-| FreeBSD | `amd64` | `flowingside-freebsd-amd64` |
-| OpenBSD | `amd64` | `flowingside-openbsd-amd64` |
-| NetBSD | `amd64` | `flowingside-netbsd-amd64` |
+Download the package for your OS from the [Latest Release](https://github.com/ycftbwc/flowingside/releases/latest) (or install straight from the AUR on Arch Linux):
 
-### 1. Install runtime dependencies
-
-Install the shared libraries for your OS (`ffmpeg` / `ffmpeg-free` is **optional** and only needed when remuxing HLS or DASH streams):
-
-- **Ubuntu 24.04 / Debian 13 (Trixie)**:
-  ```bash
-  sudo apt update
-  sudo apt install -y libtorrent-rasterbar2.0t64 libcurl4t64 libssh2-1t64 libsqlite3-0 liburing2 libpugixml1v5 libssl3t64 zlib1g libzstd1
-  # Optional for HLS/DASH streams:
-  sudo apt install -y ffmpeg
-  ```
-- **Fedora**:
-  ```bash
-  sudo dnf install -y rb_libtorrent libcurl libssh2 sqlite-libs liburing pugixml openssl-libs zlib-ng-compat libzstd
-  # Optional for HLS/DASH streams:
-  sudo dnf install -y ffmpeg-free
-  ```
-- **Arch Linux**:
-  ```bash
-  sudo pacman -S --needed libtorrent-rasterbar curl libssh2 sqlite liburing pugixml openssl zlib zstd
-  # Optional for HLS/DASH streams:
-  sudo pacman -S --needed ffmpeg
-  ```
-- **openSUSE Tumbleweed**:
-  ```bash
-  sudo zypper install -y libtorrent-rasterbar2_1 libcurl4 libssh2-1 libsqlite3-0 liburing2 libpugixml1 libopenssl3 libz1 libzstd1
-  # Optional for HLS/DASH streams:
-  sudo zypper install -y ffmpeg
-  ```
-- **Alpine Linux (`musl`)**:
-  ```sh
-  apk add libstdc++ libtorrent-rasterbar libcurl libssh2 sqlite-libs liburing pugixml libssl3 libcrypto3 zlib zstd-libs
-  # Optional for HLS/DASH streams:
-  apk add ffmpeg
-  ```
-- **FreeBSD**:
-  ```sh
-  pkg install -y libtorrent-rasterbar2 boost-libs curl libssh2 sqlite3 pugixml zstd
-  # Optional for HLS/DASH streams:
-  pkg install -y ffmpeg
-  ```
-- **OpenBSD**:
-  ```sh
-  doas pkg_add libtorrent-rasterbar boost curl libssh2 sqlite3 pugixml zstd
-  # Optional for HLS/DASH streams:
-  doas pkg_add ffmpeg
-  ```
-- **NetBSD**:
-  ```sh
-  pkgin install libtorrent-rasterbar boost-libs curl libssh2 sqlite3 pugixml zstd
-  # Or with pkg_add: /usr/sbin/pkg_add libtorrent-rasterbar boost-libs curl libssh2 sqlite3 pugixml zstd
-  # If /usr/pkg/lib is not in your dynamic loader path, add:
-  export LD_LIBRARY_PATH="/usr/pkg/lib:${LD_LIBRARY_PATH:-}"
-  ```
-
-### 2. Download, verify checksum, and install
-
-Set `ASSET` to your target from the table above (for example `flowingside-linux-x86_64-ubuntu`), verify its SHA-256 checksum, and place the binary on your `PATH`:
+### Arch Linux (AUR)
 
 ```bash
-ASSET="flowingside-linux-x86_64-ubuntu"
-BASE_URL="https://github.com/ycftbwc/flowingside/releases/latest/download"
+# Prebuilt binary (fast install, no compiling)
+yay -S flowingside-bin
 
-curl -fsSLO "$BASE_URL/$ASSET"
-curl -fsSLO "$BASE_URL/SHA256SUMS.txt"
-
-# Verify checksum (Linux: sha256sum; FreeBSD/OpenBSD: grep "$ASSET" SHA256SUMS.txt and compare with `sha256 "$ASSET"`; NetBSD: `cksum -a sha256 "$ASSET"`)
-sha256sum --ignore-missing -c SHA256SUMS.txt
-
-chmod +x "$ASSET"
-
-# System-wide install (or user-only: mkdir -p ~/.local/bin && mv "$ASSET" ~/.local/bin/flowingside)
-sudo install -m 0755 "$ASSET" /usr/local/bin/flowingside
-rm -f SHA256SUMS.txt
-
-flowingside --help
+# Or compile from source
+yay -S flowingside
 ```
 
-## Build from Source
-
-System dependencies: C++23 compiler (`g++` or `clang++`), `pkg-config`/`pkgconf`, `libtorrent-rasterbar`, `boost`, `libcurl`, `libssh2`, `sqlite3`, `pugixml`, `openssl`, `zlib`, `zstd`, `ffmpeg`, and `liburing` (optional on Linux).
-
+Or download `flowingside-<ver>-1-x86_64.pkg.tar.zst` from [Releases](https://github.com/ycftbwc/flowingside/releases/latest) and run:
 ```bash
-# Incremental parallel build -> build/flowingside
-python3 build.py
-
-# Portable optimized release build (-O3)
-python3 build.py --release
-
-# CPU-native release build (-O3 -march=native)
-python3 build.py --native
-
-# Build & run C++ unit tests
-python3 build.py --test
-
-# Run end-to-end test suite
-python3 tests/test_e2e.py
+sudo pacman -U ./flowingside-*-x86_64.pkg.tar.zst
 ```
 
-Or with GNU Make: `make` / `make release` / `make test`.
+### Ubuntu (24.04+) & Debian (13+)
 
-## Usage
+Download the matching `.deb` (`ubuntu2404_amd64`, `ubuntu2404_arm64`, or `debian13_amd64`) from [Releases](https://github.com/ycftbwc/flowingside/releases/latest) and run:
+```bash
+sudo apt install ./flowingside_*.deb
+```
+
+### Fedora
+
+Download `flowingside-<ver>-1.fedora.x86_64.rpm` from [Releases](https://github.com/ycftbwc/flowingside/releases/latest) and run:
+```bash
+sudo dnf install ./flowingside-*.fedora.x86_64.rpm
+```
+
+### openSUSE Tumbleweed
+
+Download `flowingside-<ver>-1.opensuse.x86_64.rpm` from [Releases](https://github.com/ycftbwc/flowingside/releases/latest) and run:
+```bash
+sudo zypper install ./flowingside-*.opensuse.x86_64.rpm
+```
+
+### FreeBSD (`amd64`)
+
+Download `flowingside-<ver>-freebsd-amd64.pkg` from [Releases](https://github.com/ycftbwc/flowingside/releases/latest) and run:
+```sh
+pkg add ./flowingside-*-freebsd-amd64.pkg
+```
+
+> **Note:** Only install `ffmpeg` (`ffmpeg-free` on Fedora) if you want to save `.m3u8` (HLS) or `.mpd` (DASH) video streams. Everything else works out of the box.
+
+<details>
+<summary>Alpine Linux, OpenBSD, NetBSD & standalone binaries</summary>
+
+1. Install the runtime libraries for your OS:
+   - **Alpine Linux:** `apk add libstdc++ libtorrent-rasterbar libcurl libssh2 sqlite-libs liburing pugixml libssl3 libcrypto3 zlib zstd-libs` *(optional: `ffmpeg`)*
+   - **OpenBSD:** `doas pkg_add libtorrent-rasterbar boost curl libssh2 sqlite3 pugixml zstd` *(optional: `ffmpeg`)*
+   - **NetBSD:** `pkgin install libtorrent-rasterbar boost-libs curl libssh2 sqlite3 pugixml zstd` *(set `export LD_LIBRARY_PATH="/usr/pkg/lib:${LD_LIBRARY_PATH:-}"` if `/usr/pkg/lib` is not in your loader path)*
+
+2. Download the matching binary (`flowingside-linux-x86_64-alpine-musl`, `flowingside-openbsd-amd64`, `flowingside-netbsd-amd64`, etc.) and `SHA256SUMS.txt` from [Releases](https://github.com/ycftbwc/flowingside/releases/latest):
+   ```bash
+   ASSET="flowingside-linux-x86_64-alpine-musl"
+   BASE="https://github.com/ycftbwc/flowingside/releases/latest/download"
+   curl -fsSLO "$BASE/$ASSET"
+   curl -fsSLO "$BASE/SHA256SUMS.txt"
+   sha256sum --ignore-missing -c SHA256SUMS.txt   # On OpenBSD: compare `sha256 "$ASSET"`; NetBSD: `cksum -a sha256 "$ASSET"`
+   chmod +x "$ASSET"
+   sudo install -m 0755 "$ASSET" /usr/local/bin/flowingside
+   ```
+
+</details>
+
+---
+
+## Quick Start
+
+### Download links, torrents, magnets, SFTP, or video streams
 
 ```bash
-# Add downloads (downloads into <cwd>/<source_name>/ by default, or <location>/<source_name>/)
-flowingside add <source1> [source2 ...] [--location <dir>] [--filename <name>] [--files <spec>] [--shutdown <time>] [--schedule <time>]
+# Save a single file directly into your current folder
+flowingside add https://example.com/archive.tar.gz
 
-# Probe & cache metadata without starting downloads
-flowingside info <source1> [source2 ...]
+# Save a file to a specific folder with a custom name
+flowingside add https://example.com/file.bin --location ~/Downloads --filename movie.mp4
 
-# List tasks sorted soonest-to-finish -> longest-wait
+# Download a magnet link or .torrent file
+flowingside add "magnet:?xt=urn:btih:..."
+flowingside add ~/ubuntu.torrent
+
+# Download over SFTP or save an HLS/DASH video stream as .mp4
+flowingside add sftp://user@host/path/backup.tar.zst
+flowingside add https://example.com/video/playlist.m3u8 --filename clip.mp4
+```
+
+- **Single file** (`https://.../archive.tar.gz`, single-file torrent, `.m3u8`/`.mpd`, SFTP): saves straight to `<folder>/<filename>`.
+- **Multi-file torrent**: creates `<folder>/<torrent-name>/` and keeps its files together inside.
+
+### Preview what's inside before downloading
+
+```bash
+flowingside info ~/pack.torrent
+```
+
+Example output:
+```text
+  name: Ubuntu-Pack
+  total_size: 4512345678
+  files (4):
+    [0]    2.1 GiB  Ubuntu-Pack/desktop.iso
+    [1]    1.9 GiB  Ubuntu-Pack/server.iso
+    [2]   14.2 MiB  Ubuntu-Pack/Sample/preview.mkv
+    [3]   4.00 KiB  Ubuntu-Pack/README.nfo
+```
+
+### Pick or skip specific files (`--files`)
+
+Use `--files` to choose **only** what you want, or prefix with **`!`** (or **`^`**) to download everything **except** the files you don't want:
+
+```bash
+# Pick by file number, range, or wildcard
+flowingside add ~/pack.torrent --files "0"
+flowingside add ~/pack.torrent --files "0,2-3"
+flowingside add ~/pack.torrent --files "*.iso"
+
+# Skip unwanted files (everything else is downloaded!)
+flowingside add ~/pack.torrent --files '!*.nfo,!Sample/*'
+flowingside add ~/pack.torrent --files '!1,!3'
+
+# Combine both: all .mkv files EXCEPT samples
+flowingside add ~/pack.torrent --files '*.mkv,!*sample*'
+
+# Tip: in bash/zsh, `^` works as a handy alias for `!` inside double quotes
+flowingside add ~/pack.torrent --files "^*.nfo,^Sample/*"
+
+# Already started downloading? Change your selection anytime:
+flowingside edit 1 --files '!*.nfo,!Sample/*'
+```
+
+### Manage your downloads
+
+```bash
+# See all active, scheduled, and completed downloads
 flowingside tasks
 
-# Edit, pause, resume, or remove tasks
-flowingside edit <task_id> [--location <dir>] [--filename <name>] [--files <spec>] [--schedule <time>] [--shutdown <time>] [--add-tracker <url>]
-flowingside pause <task_id | all>
-flowingside resume <task_id | all>
-flowingside remove <task_id...> [--delete-files]
+# Pause, resume, or remove tasks
+flowingside pause 1
+flowingside resume all
+flowingside remove 1 --delete-files
 
-# Daemon lifecycle & diagnostics
-flowingside status
-flowingside start
-flowingside stop
+# Schedule a download for later, or shut down your computer when finished
+flowingside add https://example.com/big.iso --schedule 2h
+flowingside add https://example.com/big.iso --shutdown finish
 ```
 
-Duration arguments accept `24h`, `1w`, `30m`, `1d12h`, raw seconds (`3600`), or `0`/`finish` (for `--shutdown` when all downloads complete).
+Durations accept `30m`, `2h`, `1d12h`, `1w`, raw seconds (`3600`), or `finish` (`0`) for `--shutdown` once everything completes.
 
-## Optional Configuration (`~/.config/flowingside/config.toml`)
+---
+
+## Optional Settings
+
+`flowingside` works out of the box with no configuration file. If you want auto-shutdown commands, a remote HTTP control API, watch folders for `.torrent` files, or RSS auto-downloads, create `~/.config/flowingside/config.toml`:
 
 ```toml
 [shutdown]
@@ -186,11 +191,27 @@ enabled = false
 poll_interval_seconds = 300
 
 # [[auto_download.watch_dir]]
-# input = "/path/to/torrents"
-# output = "/path/to/downloads"
+# input = "/home/user/Torrents"
+# output = "/home/user/Downloads"
 
 # [[auto_download.rss_feed]]
 # url = "https://example.org/feed.xml"
-# output = "/path/to/rss_downloads"
+# output = "/home/user/Downloads"
 # filter = "1080p"
 ```
+
+---
+
+<details>
+<summary>Building from source (for developers)</summary>
+
+System dependencies: C++23 compiler (`g++` or `clang++`), `pkg-config`/`pkgconf`, `libtorrent-rasterbar` (2.x), `boost`, `libcurl`, `libssh2`, `sqlite3`, `pugixml`, `openssl`, `zlib`, `zstd`, `ffmpeg` (runtime), and `liburing` (optional on Linux).
+
+```bash
+python3 build.py --release       # Optimized binary -> build/flowingside
+python3 build.py --native        # CPU-tuned binary (-O3 -march=native)
+python3 build.py --test          # Build & run C++ unit tests
+python3 tests/test_e2e.py        # Run end-to-end tests
+```
+
+</details>

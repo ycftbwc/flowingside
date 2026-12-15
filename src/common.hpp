@@ -29,6 +29,9 @@ void ensure_app_dirs();
 // Naming, path safety, and file selection
 std::string sanitize_name(std::string_view name);
 std::string derive_name_from_source(std::string_view source);
+std::filesystem::path resolve_base_dir(
+    const std::optional<std::string>& location_opt,
+    const std::string& caller_cwd);
 std::filesystem::path resolve_download_dir(
     const std::optional<std::string>& location_opt,
     const std::string& caller_cwd,

@@ -244,10 +244,9 @@ std::string derive_name_from_source(std::string_view source) {
     return sanitize_name(last);
 }
 
-std::filesystem::path resolve_download_dir(
+std::filesystem::path resolve_base_dir(
     const std::optional<std::string>& location_opt,
-    const std::string& caller_cwd,
-    const std::string& source_default_name) {
+    const std::string& caller_cwd) {
     std::filesystem::path base = location_opt && !location_opt->empty()
                                      ? std::filesystem::path(*location_opt)
                                      : std::filesystem::path(caller_cwd);
@@ -257,7 +256,14 @@ std::filesystem::path resolve_download_dir(
     std::error_code ec;
     base = std::filesystem::weakly_canonical(base, ec);
     if (ec) base = std::filesystem::path(caller_cwd);
-    return base / sanitize_name(source_default_name);
+    return base;
+}
+
+std::filesystem::path resolve_download_dir(
+    const std::optional<std::string>& location_opt,
+    const std::string& caller_cwd,
+    const std::string& source_default_name) {
+    return resolve_base_dir(location_opt, caller_cwd) / sanitize_name(source_default_name);
 }
 
 bool glob_match(std::string_view pattern, std::string_view text) {
@@ -292,37 +298,67 @@ std::vector<bool> parse_file_selection(
         return selected;
     }
 
+    struct Rule {
+        bool neg = false;
+        std::string pat;
+    };
+    std::vector<Rule> rules;
     std::stringstream ss(trimmed);
-    std::string token;
-    while (std::getline(ss, token, ',')) {
-        token = trim(token);
-        if (token.empty()) continue;
+    std::string raw_tok;
+    while (std::getline(ss, raw_tok, ',')) {
+        std::string tok = trim(raw_tok);
+        if (tok.empty()) continue;
+        bool neg = false;
+        if (tok[0] == '!' || tok[0] == '^') {
+            neg = true;
+            tok = trim(tok.substr(1));
+        }
+        if (tok.empty()) continue;
+        rules.push_back({neg, std::move(tok)});
+    }
+    if (rules.empty()) {
+        std::fill(selected.begin(), selected.end(), true);
+        return selected;
+    }
+
+    // Exclusion-only specs (e.g. "!*.nfo,!Sample/*") start with all files enabled.
+    bool all_negative = std::all_of(rules.begin(), rules.end(), [](const Rule& r) { return r.neg; });
+    if (all_negative) {
+        std::fill(selected.begin(), selected.end(), true);
+    }
+
+    auto is_digits = [](const std::string& x) {
+        return !x.empty() && std::all_of(x.begin(), x.end(), [](unsigned char c) { return std::isdigit(c); });
+    };
+
+    for (const auto& rule : rules) {
+        const std::string& token = rule.pat;
+        bool target_val = !rule.neg;
+
+        if (token == "*" || token == "all") {
+            std::fill(selected.begin(), selected.end(), target_val);
+            continue;
+        }
 
         // Check range "a-b"
         size_t dash = token.find('-');
-        bool is_range = false;
         if (dash != std::string::npos && dash > 0 && dash + 1 < token.size()) {
             std::string lhs = token.substr(0, dash);
             std::string rhs = token.substr(dash + 1);
-            auto is_num = [](const std::string& x) {
-                return std::all_of(x.begin(), x.end(), [](unsigned char c) { return std::isdigit(c); });
-            };
-            if (is_num(lhs) && is_num(rhs)) {
-                is_range = true;
+            if (is_digits(lhs) && is_digits(rhs)) {
                 size_t a = std::stoull(lhs);
                 size_t b = std::stoull(rhs);
                 if (a > b) std::swap(a, b);
                 for (size_t i = a; i <= b && i < selected.size(); ++i) {
-                    selected[i] = true;
+                    selected[i] = target_val;
                 }
+                continue;
             }
         }
-        if (is_range) continue;
 
-        bool is_idx = std::all_of(token.begin(), token.end(), [](unsigned char c) { return std::isdigit(c); });
-        if (is_idx) {
+        if (is_digits(token)) {
             size_t idx = std::stoull(token);
-            if (idx < selected.size()) selected[idx] = true;
+            if (idx < selected.size()) selected[idx] = target_val;
             continue;
         }
 
@@ -330,7 +366,7 @@ std::vector<bool> parse_file_selection(
         for (size_t i = 0; i < file_paths.size(); ++i) {
             std::filesystem::path fp(file_paths[i]);
             if (glob_match(token, file_paths[i]) || glob_match(token, fp.filename().string())) {
-                selected[i] = true;
+                selected[i] = target_val;
             }
         }
     }

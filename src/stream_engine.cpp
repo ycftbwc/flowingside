@@ -891,7 +891,12 @@ bool StreamEngine::download(const TaskRecord& task,
 
     monitor_run.store(false);
     if (mon.joinable()) mon.join();
-    if (!ok) return false;
+    if (!ok) {
+        if (cancel_flag.load()) {
+            std::filesystem::remove_all(seg_dir, ec);
+        }
+        return false;
+    }
 
     // Lossless remux using /usr/bin/ffmpeg -c copy
     std::vector<std::string> ff_args = {"-hide_banner", "-loglevel", "error", "-y"};

@@ -92,6 +92,12 @@ filter = "1080p"
 }
 
 static void test_paths_and_selection() {
+    auto b1 = resolve_base_dir(std::nullopt, "/home/user/dl");
+    assert(b1 == std::filesystem::path("/home/user/dl"));
+
+    auto b2 = resolve_base_dir(std::string("sub/dir"), "/home/user/dl");
+    assert(b2 == std::filesystem::path("/home/user/dl/sub/dir"));
+
     auto d1 = resolve_download_dir(std::nullopt, "/home/user/dl", "archive.tar.gz");
     assert(d1 == std::filesystem::path("/home/user/dl/archive.tar.gz"));
 
@@ -107,6 +113,19 @@ static void test_paths_and_selection() {
 
     auto sel3 = parse_file_selection("1-3", files);
     assert(!sel3[0] && sel3[1] && sel3[2] && sel3[3]);
+
+    auto ex1 = parse_file_selection("!README.md,!*.srt", files);
+    assert(!ex1[0] && ex1[1] && ex1[2] && !ex1[3]);
+
+    auto ex2 = parse_file_selection("!0,!2-3", files);
+    assert(!ex2[0] && ex2[1] && !ex2[2] && !ex2[3]);
+
+    auto ex3 = parse_file_selection("^*.srt,^0", files);
+    assert(!ex3[0] && ex3[1] && ex3[2] && !ex3[3]);
+
+    auto mix = parse_file_selection("*.mkv,!*ep02*", files);
+    assert(!mix[0] && mix[1] && !mix[2] && !mix[3]);
+
     std::cout << "[PASS] paths_and_selection\n";
 }
 
