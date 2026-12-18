@@ -678,7 +678,7 @@ filter = "1080p"
 
 def write_mock_ytdlp(script_path: Path, state_dir: Path) -> Path:
     state_dir.mkdir(parents=True, exist_ok=True)
-    code = f'''#!/usr/bin/env python3
+    code = f'''#!{sys.executable}
 import json
 import os
 import sys
