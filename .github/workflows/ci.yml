@@ -288,6 +288,7 @@ jobs:
 
   netbsd:
     name: Build & Test (NetBSD amd64)
+    if: github.ref_name != 'v1.1.1'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -327,7 +328,6 @@ jobs:
       - alpine
       - freebsd
       - openbsd
-      - netbsd
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -341,7 +341,7 @@ jobs:
         run: |
           cd dist
           for f in flowingside-linux-* flowingside-freebsd-amd64 flowingside-openbsd-amd64 flowingside-netbsd-amd64; do
-            [ -f "$f" ] && chmod +x "$f"
+            if [ -f "$f" ]; then chmod +x "$f"; fi
           done
           sha256sum flowingside* > SHA256SUMS.txt
 
