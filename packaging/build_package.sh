@@ -44,6 +44,7 @@ Architecture: ${arch}
 Maintainer: azerty-xmpp <azerty-xmpp@users.noreply.github.com>
 Depends: libtorrent-rasterbar2.0t64, libcurl4t64, libssh2-1t64, libsqlite3-0, liburing2, libpugixml1v5, libssl3t64, zlib1g, libzstd1
 Recommends: ffmpeg
+Suggests: yt-dlp
 Homepage: https://github.com/ycftbwc/flowingside
 Description: Fast CLI download manager for links, torrents, SFTP, and streams
  flowingside downloads HTTP/HTTPS/FTP/SFTP files, BitTorrent (v1/v2/hybrid)
@@ -90,6 +91,7 @@ License:        MIT
 URL:            https://github.com/ycftbwc/flowingside
 Requires:       ${reqs}
 Recommends:     ${recs}
+Suggests:       yt-dlp
 
 %description
 flowingside downloads HTTP/HTTPS/FTP/SFTP files, BitTorrent (v1/v2/hybrid)
@@ -135,7 +137,8 @@ arch=('x86_64')
 url="https://github.com/ycftbwc/flowingside"
 license=('MIT')
 depends=('libtorrent-rasterbar' 'curl' 'libssh2' 'sqlite' 'liburing' 'pugixml' 'openssl' 'zlib' 'zstd')
-optdepends=('ffmpeg: download and remux HLS/DASH video streams')
+optdepends=('ffmpeg: download and remux HLS/DASH video streams'
+            'yt-dlp: download from 1,000+ media sites (YouTube, Twitch, Vimeo, etc.)')
 source=("flowingside-bin" "LICENSE")
 sha256sums=('SKIP' 'SKIP')
 options=('!strip')

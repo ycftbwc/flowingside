@@ -211,6 +211,12 @@ void CacheDB::init_schema() {
             cached_at INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS ytdlp_meta_cache (
+            source TEXT PRIMARY KEY,
+            meta_json TEXT NOT NULL,
+            cached_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS segment_progress (
             task_id INTEGER NOT NULL,
             seg_idx INTEGER NOT NULL,
@@ -902,6 +908,41 @@ std::optional<Json> CacheDB::get_stream_meta(const std::string& url) {
     return std::nullopt;
 }
 
+void CacheDB::upsert_ytdlp_meta(const std::string& source, const std::string& meta_json) {
+    std::lock_guard<std::mutex> lk(mu_);
+    StmtGuard g;
+    sqlite3_prepare_v2(db_,
+                       "INSERT INTO ytdlp_meta_cache(source, meta_json, cached_at) "
+                       "VALUES(?, ?, ?) ON CONFLICT(source) DO UPDATE SET "
+                       "meta_json=excluded.meta_json, cached_at=excluded.cached_at",
+                       -1, &g.st, nullptr);
+    bind_str(g.st, 1, source);
+    bind_str(g.st, 2, meta_json);
+    sqlite3_bind_int64(g.st, 3, now_unix());
+    sqlite3_step(g.st);
+}
+
+std::optional<Json> CacheDB::get_ytdlp_meta(const std::string& source) {
+    std::lock_guard<std::mutex> lk(mu_);
+    StmtGuard g;
+    sqlite3_prepare_v2(db_,
+                       "SELECT meta_json, cached_at FROM ytdlp_meta_cache WHERE source=?",
+                       -1, &g.st, nullptr);
+    bind_str(g.st, 1, source);
+    if (sqlite3_step(g.st) == SQLITE_ROW) {
+        try {
+            Json j = Json::parse(col_str(g.st, 0));
+            if (j.is_object()) {
+                j["cached_at"] = static_cast<int64_t>(sqlite3_column_int64(g.st, 1));
+                return j;
+            }
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
 void CacheDB::replace_segments(int64_t task_id, const std::vector<SegmentRecord>& segs) {
     std::lock_guard<std::mutex> lk(mu_);
     exec_sql("BEGIN IMMEDIATE;");
@@ -1040,6 +1081,7 @@ Json CacheDB::get_cache_stats() {
     j["urls_cached"] = count_table("url_meta_cache");
     j["hosts_cached"] = count_table("host_capabilities");
     j["streams_cached"] = count_table("stream_meta_cache");
+    j["ytdlp_cached"] = count_table("ytdlp_meta_cache");
     return j;
 }
 

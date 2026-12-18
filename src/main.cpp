@@ -9,6 +9,7 @@
 #include "stream_engine.hpp"
 #include "torrent_engine.hpp"
 #include "tracker_manager.hpp"
+#include "ytdlp_engine.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -50,6 +51,7 @@ Usage:
 
 Time format: 24h, 1w, 30m, 1d12h, 3600 (seconds), or 0/finish (for --shutdown on finish).
 File selection (--files): indices/ranges/globs ("0,2-4,*.mkv"), or exclude with ! / ^ ("!*.nfo,!Sample/*").
+Media sites / playlists / searches (e.g. YouTube, Twitch, ytsearch5:query, rtmp://) automatically use yt-dlp when installed.
 )";
 }
 
@@ -202,11 +204,20 @@ void print_info_items(const Json& items_arr) {
                     int64_t bw = t.get("bandwidth").as_int(0);
                     std::string codecs = t.get("codecs").as_string();
                     std::string lang = t.get("language").as_string();
+                    std::string fmt_id = t.get("format_id").as_string();
+                    std::string ext = t.get("ext").as_string();
                     std::cout << "    [" << idx << "] " << tk;
                     if (!res.empty()) std::cout << " " << res;
                     if (bw > 0) std::cout << " " << (bw / 1000) << "kbps";
                     if (!codecs.empty()) std::cout << " (" << codecs << ")";
                     if (!lang.empty()) std::cout << " [" << lang << "]";
+                    if (!fmt_id.empty() || !ext.empty()) {
+                        std::cout << " [";
+                        if (!fmt_id.empty()) std::cout << "id=" << fmt_id;
+                        if (!fmt_id.empty() && !ext.empty()) std::cout << " ";
+                        if (!ext.empty()) std::cout << ext;
+                        std::cout << "]";
+                    }
                     std::cout << "\n";
                 }
             } else if (v.is_array() || v.is_object()) {
@@ -232,6 +243,7 @@ Json offline_probe_info(const std::vector<std::string>& sources) {
     SftpEngine sftp(db);
     StreamEngine stream(db, direct);
     TorrentEngine torrent(db, tm, nullptr);
+    YtDlpEngine ytdlp(db);
 
     bool need_lt_session = false;
     for (const auto& s : sources) {
@@ -245,17 +257,42 @@ Json offline_probe_info(const std::vector<std::string>& sources) {
     Json items = Json::array();
     for (const auto& s : sources) {
         SourceKind k = classify_source(s);
-        if (k == SourceKind::TorrentFile || k == SourceKind::TorrentUrl || k == SourceKind::Magnet) {
+        if (k == SourceKind::YtDlp) {
+            items.push_back(ytdlp.probe(s));
+        } else if (k == SourceKind::TorrentFile || k == SourceKind::TorrentUrl || k == SourceKind::Magnet) {
             items.push_back(torrent.probe_torrent(s));
         } else if (k == SourceKind::Sftp) {
             items.push_back(sftp.probe(s));
         } else if (k == SourceKind::Stream) {
-            items.push_back(stream.probe(s));
+            Json sj = stream.probe(s);
+            if (sj.contains("error") && YtDlpEngine::is_available()) {
+                Json yj = ytdlp.probe(s);
+                if (!yj.contains("error")) {
+                    items.push_back(std::move(yj));
+                    continue;
+                }
+            }
+            items.push_back(std::move(sj));
         } else {
             Json j = direct.probe(s);
             std::string ct = to_lower(j.get("content_type").as_string());
             if (ct.find("mpegurl") != std::string::npos || ct.find("dash+xml") != std::string::npos) {
-                items.push_back(stream.probe(s));
+                Json sj = stream.probe(s);
+                if (sj.contains("error") && YtDlpEngine::is_available()) {
+                    Json yj = ytdlp.probe(s);
+                    if (!yj.contains("error")) {
+                        items.push_back(std::move(yj));
+                        continue;
+                    }
+                }
+                items.push_back(std::move(sj));
+            } else if (should_try_ytdlp_fallback(s, j) && YtDlpEngine::is_available()) {
+                Json yj = ytdlp.probe(s);
+                if (!yj.contains("error")) {
+                    items.push_back(std::move(yj));
+                } else {
+                    items.push_back(std::move(j));
+                }
             } else {
                 items.push_back(std::move(j));
             }
@@ -504,6 +541,11 @@ int main(int argc, char** argv) {
             });
             resp["auto_download"] = Json(JsonObject{
                 {"configured", Json(cfg.auto_download_is_active())},
+            });
+            std::string ybin = YtDlpEngine::find_binary();
+            resp["ytdlp"] = Json(JsonObject{
+                {"available", Json(!ybin.empty())},
+                {"binary", Json(ybin)},
             });
         }
         std::cout << resp.dump(2) << "\n";

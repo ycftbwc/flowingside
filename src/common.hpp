@@ -68,8 +68,12 @@ enum class SourceKind {
     Magnet,
     Sftp,
     Stream,     // .m3u8 / .mpd
+    YtDlp,      // media platforms, ytdlp: prefix, search queries, rtmp/rtsp/mms
     DirectUrl,  // http / https / ftp / ftps
 };
+std::string strip_ytdlp_prefix(std::string_view source);
+bool is_ytdlp_search_source(std::string_view source);
+bool is_known_ytdlp_host(std::string_view host);
 SourceKind classify_source(std::string_view source);
 
 // Simple thread-safe logger

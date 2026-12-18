@@ -195,7 +195,13 @@ std::string sanitize_name(std::string_view name) {
 }
 
 std::string derive_name_from_source(std::string_view source) {
-    std::string s = trim(source);
+    std::string s = strip_ytdlp_prefix(source);
+    if (is_ytdlp_search_source(s)) {
+        size_t colon = s.find(':');
+        if (colon != std::string::npos && colon + 1 < s.size()) {
+            return sanitize_name(trim(s.substr(colon + 1)));
+        }
+    }
     if (starts_with_icase(s, "magnet:?")) {
         // Look for dn= parameter
         size_t pos = s.find("dn=");
@@ -638,8 +644,75 @@ std::string extract_url_scheme(std::string_view url) {
     return to_lower(url.substr(0, pos));
 }
 
+namespace {
+bool has_direct_binary_extension(std::string_view path_no_q) {
+    static const char* const kExts[] = {
+        ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".rar",
+        ".iso", ".img", ".deb", ".rpm", ".pkg", ".apk", ".exe", ".msi", ".dmg",
+        ".bin", ".pdf", ".epub", ".torrent",
+    };
+    for (const char* ext : kExts) {
+        if (ends_with_icase(path_no_q, ext)) return true;
+    }
+    return false;
+}
+}  // namespace
+
+std::string strip_ytdlp_prefix(std::string_view source) {
+    std::string s = trim(source);
+    if (starts_with_icase(s, "ytdlp:")) {
+        return trim(s.substr(6));
+    }
+    return s;
+}
+
+bool is_ytdlp_search_source(std::string_view source) {
+    std::string s = trim(source);
+    if (s.find("://") != std::string::npos) return false;
+    size_t colon = s.find(':');
+    if (colon == std::string::npos || colon < 6 || colon + 1 >= s.size()) return false;
+    std::string pre = to_lower(s.substr(0, colon));
+    size_t sp = pre.find("search");
+    if (sp == std::string::npos || sp < 1) return false;
+    for (size_t i = 0; i < sp; ++i) {
+        if (pre[i] < 'a' || pre[i] > 'z') return false;
+    }
+    std::string suffix = pre.substr(sp + 6);
+    if (suffix.empty() || suffix == "all" || suffix == "date") return true;
+    auto all_digits = [](std::string_view x) {
+        return !x.empty() && std::all_of(x.begin(), x.end(), [](unsigned char c) { return std::isdigit(c); });
+    };
+    if (all_digits(suffix)) return true;
+    if (suffix.starts_with("date") && all_digits(suffix.substr(4))) return true;
+    return false;
+}
+
+bool is_known_ytdlp_host(std::string_view host) {
+    std::string h = to_lower(trim(host));
+    if (h.empty()) return false;
+    while (!h.empty() && h.back() == '.') h.pop_back();
+    static const char* const kDomains[] = {
+        "youtube.com", "youtu.be", "twitch.tv", "vimeo.com", "soundcloud.com",
+        "tiktok.com", "dailymotion.com", "dai.ly", "bilibili.com", "b23.tv",
+        "bandcamp.com", "rumble.com", "odysee.com", "kick.com", "streamable.com",
+        "nicovideo.jp", "fb.watch", "v.redd.it", "x.com", "twitter.com",
+        "instagram.com", "facebook.com", "ted.com", "loom.com", "mixcloud.com",
+        "audiomack.com", "crunchyroll.com", "nebula.tv",
+    };
+    for (const char* dom : kDomains) {
+        std::string_view d(dom);
+        if (h == d) return true;
+        if (h.size() > d.size() && h[h.size() - d.size() - 1] == '.' &&
+            h.compare(h.size() - d.size(), d.size(), d) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 SourceKind classify_source(std::string_view source) {
     std::string s = trim(source);
+    if (starts_with_icase(s, "ytdlp:")) return SourceKind::YtDlp;
     if (starts_with_icase(s, "magnet:?")) return SourceKind::Magnet;
     if (starts_with_icase(s, "sftp://")) return SourceKind::Sftp;
 
@@ -659,6 +732,18 @@ SourceKind classify_source(std::string_view source) {
     if (s.find("://") == std::string::npos) {
         std::error_code ec;
         if (std::filesystem::exists(s, ec)) return SourceKind::TorrentFile;
+        if (is_ytdlp_search_source(s)) return SourceKind::YtDlp;
+        return SourceKind::DirectUrl;
+    }
+
+    std::string scheme = extract_url_scheme(s);
+    if (scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps") {
+        return SourceKind::YtDlp;
+    }
+    if ((scheme == "http" || scheme == "https") &&
+        !has_direct_binary_extension(path_no_q) &&
+        is_known_ytdlp_host(extract_url_host(s))) {
+        return SourceKind::YtDlp;
     }
     return SourceKind::DirectUrl;
 }

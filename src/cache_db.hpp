@@ -177,6 +177,10 @@ public:
                             double duration_sec, const std::string& variants_json);
     std::optional<Json> get_stream_meta(const std::string& url);
 
+    // yt-dlp metadata cache
+    void upsert_ytdlp_meta(const std::string& source, const std::string& meta_json);
+    std::optional<Json> get_ytdlp_meta(const std::string& source);
+
     // Segment progress
     void replace_segments(int64_t task_id, const std::vector<SegmentRecord>& segs);
     std::vector<SegmentRecord> get_segments(int64_t task_id);

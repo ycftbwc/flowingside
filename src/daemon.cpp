@@ -100,6 +100,7 @@ int Daemon::run() {
     direct_ = std::make_unique<DirectEngine>(*db_);
     sftp_ = std::make_unique<SftpEngine>(*db_);
     stream_ = std::make_unique<StreamEngine>(*db_, *direct_);
+    ytdlp_ = std::make_unique<YtDlpEngine>(*db_);
 
     torrent_ = std::make_unique<TorrentEngine>(*db_, *trackers_, [this](const TorrentStatusUpdate& u) {
         auto cur = db_->get_task(u.task_id);
@@ -220,6 +221,9 @@ int64_t Daemon::enqueue_download(const std::string& source,
         case SourceKind::Stream:
             t.type = "stream";
             break;
+        case SourceKind::YtDlp:
+            t.type = "ytdlp";
+            break;
         case SourceKind::DirectUrl:
             t.type = "direct";
             break;
@@ -293,6 +297,15 @@ void Daemon::launch_task(const TaskRecord& task_in) {
                 effective_type = "stream";
                 task.type = "stream";
                 db_->update_task(task);
+            } else if (should_try_ytdlp_fallback(task.source, p) && YtDlpEngine::is_available()) {
+                Json yp = ytdlp_->probe(task.source, false);
+                if (!yp.contains("error")) {
+                    effective_type = "ytdlp";
+                    task.type = "ytdlp";
+                    std::string ytitle = yp.get("title").as_string();
+                    if (!ytitle.empty()) task.name = ytitle;
+                    db_->update_task(task);
+                }
             }
         }
 
@@ -313,6 +326,12 @@ void Daemon::launch_task(const TaskRecord& task_in) {
             if (!dp.final_filename.empty() && upd.output_filename.empty()) {
                 upd.output_filename = dp.final_filename;
             }
+            if (!dp.display_name.empty()) {
+                upd.name = dp.display_name;
+            }
+            if (!dp.saved_paths_json.empty()) {
+                upd.meta_json = dp.saved_paths_json;
+            }
             if (upd.status == "completed" && upd.finished_at == 0) upd.finished_at = now_unix();
             db_->update_task(upd);
             if (upd.status == "downloading") last_activity_ms_.store(now_ms());
@@ -322,10 +341,43 @@ void Daemon::launch_task(const TaskRecord& task_in) {
         bool ok = false;
         if (effective_type == "sftp") {
             ok = sftp_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, err);
+        } else if (effective_type == "ytdlp") {
+            ok = ytdlp_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, err);
         } else if (effective_type == "stream") {
             ok = stream_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, err);
+            if (!ok && !wh->pause_flag.load() && !wh->cancel_flag.load() && YtDlpEngine::is_available()) {
+                std::string stream_err = err;
+                log_info("Stream engine failed for task #" + std::to_string(task.id) +
+                         " (" + stream_err + "); trying yt-dlp fallback");
+                std::error_code rm_ec;
+                std::filesystem::remove_all(out_dir / (".flowingside_tmp_" + std::to_string(task.id)), rm_ec);
+                task.type = "ytdlp";
+                db_->update_task(task);
+                std::string y_err;
+                ok = ytdlp_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, y_err);
+                if (!ok) {
+                    err = stream_err + "; yt-dlp fallback failed: " + y_err;
+                }
+            }
         } else {
             ok = direct_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, err);
+            if (!ok && !wh->pause_flag.load() && !wh->cancel_flag.load() && YtDlpEngine::is_available()) {
+                Json yp = ytdlp_->probe(task.source, false);
+                if (!yp.contains("error")) {
+                    std::string direct_err = err;
+                    log_info("Direct engine failed for task #" + std::to_string(task.id) +
+                             " (" + direct_err + "); trying yt-dlp fallback");
+                    task.type = "ytdlp";
+                    std::string ytitle = yp.get("title").as_string();
+                    if (!ytitle.empty()) task.name = ytitle;
+                    db_->update_task(task);
+                    std::string y_err;
+                    ok = ytdlp_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, y_err);
+                    if (!ok) {
+                        err = direct_err + "; yt-dlp fallback failed: " + y_err;
+                    }
+                }
+            }
         }
 
         if (!ok) {
@@ -495,25 +547,53 @@ bool Daemon::remove_single_task(int64_t task_id, bool delete_files) {
             std::optional<std::string> loc_opt = cur->location;
             auto base_dir = resolve_base_dir(loc_opt, cur->caller_cwd);
             std::error_code ec;
-            std::string fname;
-            if (!cur->output_filename.empty()) {
-                fname = sanitize_name(cur->output_filename);
-            } else if (cur->type == "stream") {
-                std::string bn = sanitize_name(cur->name.empty() ? "stream.mp4" : cur->name);
-                if (!ends_with_icase(bn, ".mp4") && !ends_with_icase(bn, ".mkv")) {
-                    if (ends_with_icase(bn, ".m3u8")) bn.resize(bn.size() - 5);
-                    else if (ends_with_icase(bn, ".mpd")) bn.resize(bn.size() - 4);
-                    bn += ".mp4";
+            if (cur->type == "ytdlp") {
+                std::filesystem::remove_all(base_dir / (".flowingside_ytdlp_" + std::to_string(task_id)), ec);
+                bool deleted_any = false;
+                try {
+                    Json meta = Json::parse(cur->meta_json);
+                    for (const auto& fp : meta.get("saved_files").as_array()) {
+                        std::string ps = fp.as_string();
+                        if (!ps.empty()) {
+                            std::filesystem::remove(ps, ec);
+                            deleted_any = true;
+                        }
+                    }
+                    std::string pdir = meta.get("playlist_dir").as_string();
+                    if (!pdir.empty()) {
+                        std::filesystem::path pd = std::filesystem::weakly_canonical(pdir, ec);
+                        std::filesystem::path bd = std::filesystem::weakly_canonical(base_dir, ec);
+                        if (!pd.empty() && pd != bd) {
+                            std::filesystem::remove_all(pd, ec);
+                            deleted_any = true;
+                        }
+                    }
+                } catch (...) {
                 }
-                fname = bn;
-            } else if (!cur->name.empty()) {
-                fname = sanitize_name(cur->name);
-            }
-            if (!fname.empty()) {
-                std::filesystem::remove(base_dir / fname, ec);
-            }
-            if (cur->type == "stream") {
-                std::filesystem::remove_all(base_dir / (".flowingside_tmp_" + std::to_string(task_id)), ec);
+                if (!deleted_any && !cur->output_filename.empty()) {
+                    std::filesystem::remove(base_dir / sanitize_name(cur->output_filename), ec);
+                }
+            } else {
+                std::string fname;
+                if (!cur->output_filename.empty()) {
+                    fname = sanitize_name(cur->output_filename);
+                } else if (cur->type == "stream") {
+                    std::string bn = sanitize_name(cur->name.empty() ? "stream.mp4" : cur->name);
+                    if (!ends_with_icase(bn, ".mp4") && !ends_with_icase(bn, ".mkv")) {
+                        if (ends_with_icase(bn, ".m3u8")) bn.resize(bn.size() - 5);
+                        else if (ends_with_icase(bn, ".mpd")) bn.resize(bn.size() - 4);
+                        bn += ".mp4";
+                    }
+                    fname = bn;
+                } else if (!cur->name.empty()) {
+                    fname = sanitize_name(cur->name);
+                }
+                if (!fname.empty()) {
+                    std::filesystem::remove(base_dir / fname, ec);
+                }
+                if (cur->type == "stream") {
+                    std::filesystem::remove_all(base_dir / (".flowingside_tmp_" + std::to_string(task_id)), ec);
+                }
             }
         }
     }
@@ -532,6 +612,9 @@ void Daemon::pause_all_and_stop() {
 
 Json Daemon::probe_any(const std::string& source) {
     SourceKind k = classify_source(source);
+    if (k == SourceKind::YtDlp) {
+        return ytdlp_->probe(source);
+    }
     if (k == SourceKind::TorrentFile || k == SourceKind::TorrentUrl || k == SourceKind::Magnet) {
         return torrent_->probe_torrent(source);
     }
@@ -539,12 +622,26 @@ Json Daemon::probe_any(const std::string& source) {
         return sftp_->probe(source);
     }
     if (k == SourceKind::Stream) {
-        return stream_->probe(source);
+        Json sj = stream_->probe(source);
+        if (sj.contains("error") && YtDlpEngine::is_available()) {
+            Json yj = ytdlp_->probe(source);
+            if (!yj.contains("error")) return yj;
+        }
+        return sj;
     }
     Json j = direct_->probe(source);
     std::string ct = to_lower(j.get("content_type").as_string());
     if (ct.find("mpegurl") != std::string::npos || ct.find("dash+xml") != std::string::npos) {
-        return stream_->probe(source);
+        Json sj = stream_->probe(source);
+        if (sj.contains("error") && YtDlpEngine::is_available()) {
+            Json yj = ytdlp_->probe(source);
+            if (!yj.contains("error")) return yj;
+        }
+        return sj;
+    }
+    if (should_try_ytdlp_fallback(source, j) && YtDlpEngine::is_available()) {
+        Json yj = ytdlp_->probe(source);
+        if (!yj.contains("error")) return yj;
     }
     return j;
 }
@@ -600,6 +697,11 @@ Json Daemon::build_status_response() {
         {"enabled", Json(cfg_.auto_download_is_active())},
         {"watch_dirs", Json(static_cast<int64_t>(cfg_.auto_download.watch_dirs.size()))},
         {"rss_feeds", Json(static_cast<int64_t>(cfg_.auto_download.rss_feeds.size()))},
+    });
+    std::string ybin = YtDlpEngine::find_binary();
+    resp["ytdlp"] = Json(JsonObject{
+        {"available", Json(!ybin.empty())},
+        {"binary", Json(ybin)},
     });
     resp["tracker_last_sync"] = trackers_->last_sync_unix();
     resp["timestamp"] = now_ts;

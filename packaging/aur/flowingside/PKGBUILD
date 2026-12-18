@@ -10,7 +10,8 @@ url="https://github.com/ycftbwc/flowingside"
 license=('MIT')
 depends=('libtorrent-rasterbar' 'curl' 'libssh2' 'sqlite' 'liburing' 'pugixml' 'openssl' 'zlib' 'zstd')
 makedepends=('gcc' 'pkgconf' 'boost' 'python')
-optdepends=('ffmpeg: download and remux HLS/DASH video streams')
+optdepends=('ffmpeg: download and remux HLS/DASH video streams'
+            'yt-dlp: download from 1,000+ media sites (YouTube, Twitch, Vimeo, etc.)')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('0cda135f5a613b90696e44df122f699c4ad58dbaf2fed9903d3ecc1ba40b4c56')
 

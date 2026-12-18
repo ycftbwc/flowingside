@@ -11,6 +11,7 @@
 #include "stream_engine.hpp"
 #include "torrent_engine.hpp"
 #include "tracker_manager.hpp"
+#include "ytdlp_engine.hpp"
 
 #include <atomic>
 #include <filesystem>
@@ -42,6 +43,7 @@ private:
     std::unique_ptr<SftpEngine> sftp_;
     std::unique_ptr<StreamEngine> stream_;
     std::unique_ptr<TorrentEngine> torrent_;
+    std::unique_ptr<YtDlpEngine> ytdlp_;
     std::unique_ptr<AutoDownloader> auto_dl_;
     std::unique_ptr<RemoteApi> remote_;
     std::unique_ptr<IpcServer> ipc_;

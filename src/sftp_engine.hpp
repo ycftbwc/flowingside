@@ -19,6 +19,8 @@ struct DirectProgress {
     double speed_bps = 0.0;
     int64_t eta_seconds = -1;
     std::string final_filename;
+    std::string display_name;      // optional: updates task.name (e.g. video/playlist title)
+    std::string saved_paths_json;  // optional: JSON object stored in task.meta_json for cleanup
     std::string error_msg;
 };
 

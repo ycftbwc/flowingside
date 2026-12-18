@@ -676,6 +676,420 @@ filter = "1080p"
         srv.server_close()
 
 
+def write_mock_ytdlp(script_path: Path, state_dir: Path) -> Path:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    code = f'''#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+STATE = Path({repr(str(state_dir))})
+args = sys.argv[1:]
+
+dump_json = "--dump-single-json" in args
+home_dir = Path(".")
+temp_dir = Path(".")
+out_tmpl = "%(title)s.%(ext)s"
+items_spec = None
+source = ""
+
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--":
+        if i + 1 < len(args):
+            source = args[i + 1]
+        break
+    elif a == "-P" and i + 1 < len(args):
+        val = args[i + 1]
+        if val.startswith("home:"):
+            home_dir = Path(val[5:])
+        elif val.startswith("temp:"):
+            temp_dir = Path(val[5:])
+        else:
+            home_dir = Path(val)
+        i += 1
+    elif a == "-o" and i + 1 < len(args):
+        out_tmpl = args[i + 1]
+        i += 1
+    elif a == "-I" and i + 1 < len(args):
+        items_spec = args[i + 1]
+        i += 1
+    i += 1
+
+def emit(s):
+    sys.stdout.write(s + "\\n")
+    sys.stdout.flush()
+
+def resolve_name(tmpl, title, ext):
+    if tmpl == "%(title)s.%(ext)s":
+        return f"{{title}}.{{ext}}"
+    return tmpl.replace("%(ext)s", ext).replace("%%", "%")
+
+if "plain.html" in source:
+    sys.stderr.write(f"ERROR: Unsupported URL: {{source}}\\n")
+    sys.exit(1)
+
+if dump_json:
+    if "embed.html" in source:
+        emit(json.dumps({{
+            "_type": "video",
+            "id": "embed1",
+            "title": "Mock Embed Video",
+            "ext": "mp4",
+            "extractor_key": "HTML5MediaEmbed",
+            "duration": 12.5,
+            "formats": [
+                {{"format_id": "18", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "width": 640, "height": 360, "tbr": 500}},
+            ],
+        }}))
+        sys.exit(0)
+    if "blocked403" in source:
+        emit(json.dumps({{
+            "_type": "video",
+            "id": "blk403",
+            "title": "Unblocked Clip",
+            "ext": "mp4",
+            "extractor_key": "MockUnblock",
+            "formats": [
+                {{"format_id": "best1", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "width": 1280, "height": 720, "tbr": 1500}},
+            ],
+        }}))
+        sys.exit(0)
+    if source == "ytsearch2:demo":
+        emit(json.dumps({{
+            "_type": "playlist",
+            "id": "demo",
+            "title": "Demo Search",
+            "extractor_key": "YoutubeSearch",
+            "playlist_count": 2,
+            "entries": [
+                {{"id": "d1", "title": "First Clip", "ext": "mp4", "duration": 5}},
+                {{"id": "d2", "title": "Second Clip", "ext": "mp4", "duration": 8}},
+            ],
+        }}))
+        sys.exit(0)
+    if "slow_video" in source:
+        emit(json.dumps({{
+            "_type": "video",
+            "id": "slow1",
+            "title": "Slow Clip",
+            "ext": "mp4",
+            "extractor_key": "MockSlow",
+            "formats": [
+                {{"format_id": "1", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "width": 640, "height": 360, "tbr": 400}},
+            ],
+        }}))
+        sys.exit(0)
+    sys.stderr.write(f"ERROR: Unknown mock source: {{source}}\\n")
+    sys.exit(1)
+
+home_dir.mkdir(parents=True, exist_ok=True)
+temp_dir.mkdir(parents=True, exist_ok=True)
+
+if "embed.html" in source:
+    data = b"MOCK_EMBED_MP4_PAYLOAD" * 64
+    emit(f"FS_PROG|downloading|{{len(data)//2}}|{{len(data)}}|NA|1024.0|1|Mock Embed Video")
+    out_p = home_dir / resolve_name(out_tmpl, "Mock Embed Video", "mp4")
+    out_p.write_bytes(data)
+    emit(f"FS_PROG|finished|{{len(data)}}|{{len(data)}}|NA|2048.0|NA|Mock Embed Video")
+    emit(f"FS_FINAL:{{out_p}}")
+    sys.exit(0)
+
+if "blocked403" in source:
+    data = b"MOCK_403_BYPASS_PAYLOAD" * 32
+    out_p = home_dir / resolve_name(out_tmpl, "Unblocked Clip", "mp4")
+    out_p.write_bytes(data)
+    emit(f"FS_PROG|finished|{{len(data)}}|{{len(data)}}|NA|2048.0|NA|Unblocked Clip")
+    emit(f"FS_FINAL:{{out_p}}")
+    sys.exit(0)
+
+if source == "ytsearch2:demo":
+    entries = [("First Clip", b"FIRST_CLIP_BYTES"), ("Second Clip", b"SECOND_CLIP_BYTES")]
+    chosen = [1, 2]
+    if items_spec:
+        chosen = [int(x.strip()) for x in items_spec.split(",") if x.strip().isdigit()]
+    for idx in chosen:
+        title, data = entries[idx - 1]
+        out_p = home_dir / resolve_name(out_tmpl, title, "mp4")
+        out_p.write_bytes(data)
+        emit(f"FS_PROG|finished|{{len(data)}}|{{len(data)}}|NA|2048.0|NA|{{title}}")
+        emit(f"FS_FINAL:{{out_p}}")
+    sys.exit(0)
+
+if "slow_video" in source:
+    part_p = temp_dir / "slow.part"
+    if not part_p.exists():
+        part_p.write_bytes(b"PART1_")
+        for step in range(40):
+            emit(f"FS_PROG|downloading|{{(step + 1) * 100}}|4000|NA|1000.0|3|Slow Clip")
+            time.sleep(0.1)
+    else:
+        prior = part_p.read_bytes()
+        out_p = home_dir / resolve_name(out_tmpl, "Slow Clip", "mp4")
+        data = prior + b"PART2_DONE"
+        out_p.write_bytes(data)
+        part_p.unlink(missing_ok=True)
+        emit(f"FS_PROG|finished|{{len(data)}}|{{len(data)}}|NA|2000.0|NA|Slow Clip")
+        emit(f"FS_FINAL:{{out_p}}")
+        sys.exit(0)
+    sys.exit(1)
+
+sys.stderr.write(f"ERROR: Unsupported download source: {{source}}\\n")
+sys.exit(1)
+'''
+    script_path.write_text(code)
+    script_path.chmod(0o755)
+    return script_path
+
+
+def test_7_ytdlp_fallback_and_integration(home: Path, work: Path):
+    # --- Part A: deterministic mock yt-dlp (runs on all CI OSes) ---
+    mock_bin = write_mock_ytdlp(work / "mock_ytdlp.py", work / "mock_state")
+    env = make_env(home)
+    env["FLOWINGSIDE_YTDLP_BIN"] = str(mock_bin)
+
+    html_embed = b"<html><head><title>Embed</title></head><body><video src='/x.mp4'></video></body></html>"
+    html_plain = b"<html><body><h1>Plain Page</h1></body></html>"
+    direct_bin = b"DIRECT_OK_PAYLOAD" * 64
+    direct_sha = hashlib.sha256(direct_bin).hexdigest()
+
+    port = free_port()
+
+    class MixedHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _handle(self, head_only: bool):
+            if self.path == "/blocked403":
+                body = b"Forbidden"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(body)
+                return
+            if self.path == "/embed.html":
+                body, ct = html_embed, "text/html; charset=utf-8"
+            elif self.path == "/plain.html":
+                body, ct = html_plain, "text/html; charset=utf-8"
+            elif self.path == "/slow_video":
+                body, ct = html_embed, "text/html; charset=utf-8"
+            elif self.path == "/direct.bin":
+                body, ct = direct_bin, "application/octet-stream"
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def do_HEAD(self):
+            self._handle(True)
+
+        def do_GET(self):
+            self._handle(False)
+
+    srv = RangeHTTPServer(("127.0.0.1", port), MixedHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1. status reports yt-dlp available
+        st = json.loads(run_cli(["status"], env, work).stdout)
+        assert st["ytdlp"]["available"] is True and st["ytdlp"]["binary"] == str(mock_bin), f"bad status: {st}"
+
+        # 2. HTML embed info caches cleanly
+        embed_url = f"http://127.0.0.1:{port}/embed.html"
+        i1 = json.loads(run_cli(["info", embed_url, "--json"], env, work).stdout)[0]
+        assert i1["kind"] == "ytdlp" and i1["title"] == "Mock Embed Video" and i1["cache_hit"] is False, i1
+        i2 = json.loads(run_cli(["info", embed_url, "--json"], env, work).stdout)[0]
+        assert i2["kind"] == "ytdlp" and i2["cache_hit"] is True, i2
+
+        # 3. Plain HTML declined by yt-dlp falls back cleanly to DirectEngine
+        plain_url = f"http://127.0.0.1:{port}/plain.html"
+        plain_info = json.loads(run_cli(["info", plain_url, "--json"], env, work).stdout)[0]
+        assert plain_info["kind"] == "direct", plain_info
+        dl_dir = work / "yt_dl"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        run_cli(["add", plain_url, "--location", str(dl_dir)], env, work)
+        wait_for(lambda: (dl_dir / "plain.html").is_file() and (dl_dir / "plain.html").read_bytes() == html_plain,
+                 timeout=15.0, desc="plain HTML direct download")
+
+        # 4. HTTP 403 auto-delegates to yt-dlp, saves directly with --filename, remove --delete-files deletes it
+        blk_url = f"http://127.0.0.1:{port}/blocked403"
+        r_blk = json.loads(run_cli([
+            "add", blk_url, "--location", str(dl_dir), "--filename", "unblocked.mp4", "--json"
+        ], env, work).stdout)
+        blk_id = r_blk["created_ids"][0]
+        blk_out = dl_dir / "unblocked.mp4"
+        wait_for(lambda: blk_out.is_file() and blk_out.read_bytes() == b"MOCK_403_BYPASS_PAYLOAD" * 32,
+                 timeout=15.0, desc="HTTP 403 yt-dlp fallback download")
+        assert not any(p.name.startswith(".flowingside_ytdlp_") for p in dl_dir.iterdir())
+        run_cli(["remove", str(blk_id), "--delete-files"], env, work)
+        assert not blk_out.exists(), "remove --delete-files should remove yt-dlp saved file"
+
+        # 5. Playlist/search: --files "!0" -> single item direct save (NO wrapper dir); default -> wrapper dir with 2 items
+        run_cli(["add", "ytsearch2:demo", "--location", str(dl_dir), "--files", "!0"], env, work)
+        single_pl_out = dl_dir / "Second Clip.mp4"
+        wait_for(lambda: single_pl_out.is_file() and single_pl_out.read_bytes() == b"SECOND_CLIP_BYTES",
+                 timeout=15.0, desc="single-item playlist direct save")
+        assert not (dl_dir / "Demo Search").exists(), "single selected playlist item must not create wrapper dir"
+
+        pl_all_dir = work / "yt_pl_all"
+        pl_all_dir.mkdir(parents=True, exist_ok=True)
+        run_cli(["add", "ytsearch2:demo", "--location", str(pl_all_dir)], env, work)
+        wait_for(lambda: (pl_all_dir / "Demo Search" / "First Clip.mp4").is_file() and
+                         (pl_all_dir / "Demo Search" / "Second Clip.mp4").is_file(),
+                 timeout=15.0, desc="multi-item playlist wrapper directory save")
+
+        # 6. Pause & resume preserves temp dir and completes cleanly
+        slow_dir = work / "yt_slow"
+        slow_dir.mkdir(parents=True, exist_ok=True)
+        slow_url = f"http://127.0.0.1:{port}/slow_video"
+        r_slow = json.loads(run_cli([
+            "add", slow_url, "--location", str(slow_dir), "--filename", "slow.mp4", "--json"
+        ], env, work).stdout)
+        slow_id = r_slow["created_ids"][0]
+        slow_tmp = slow_dir / f".flowingside_ytdlp_{slow_id}"
+        wait_for(lambda: (slow_tmp / "slow.part").is_file(), timeout=10.0, desc="mock yt-dlp .part created")
+        run_cli(["pause", str(slow_id)], env, work)
+        tasks_p = json.loads(run_cli(["tasks", "--json"], env, work).stdout)["tasks"]
+        assert any(x["id"] == slow_id and x["status"] == "paused" for x in tasks_p), tasks_p
+        assert (slow_tmp / "slow.part").is_file(), "pause must preserve yt-dlp temp .part file"
+
+        run_cli(["resume", str(slow_id)], env, work)
+        slow_out = slow_dir / "slow.mp4"
+        wait_for(lambda: slow_out.is_file() and slow_out.read_bytes() == b"PART1_PART2_DONE",
+                 timeout=15.0, desc="resumed yt-dlp completion")
+        assert not slow_tmp.exists(), "completed yt-dlp download should clean temp dir"
+
+        wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=10.0, desc="auto-exit after mock yt-dlp")
+
+        # 7. Missing yt-dlp gives clear error for media URL while direct downloads still work
+        missing_home = work / "missing_yt_home"
+        missing_home.mkdir(parents=True, exist_ok=True)
+        missing_env = make_env(missing_home)
+        missing_env["FLOWINGSIDE_YTDLP_BIN"] = "/nonexistent/yt-dlp"
+        miss_info = json.loads(run_cli(["info", "https://www.youtube.com/watch?v=test", "--json"], missing_env, work).stdout)[0]
+        assert "error" in miss_info and "yt-dlp" in miss_info["error"].lower(), miss_info
+        miss_dl = work / "miss_dl"
+        miss_dl.mkdir(parents=True, exist_ok=True)
+        run_cli(["add", f"http://127.0.0.1:{port}/direct.bin", "--location", str(miss_dl)], missing_env, work)
+        wait_for(lambda: (miss_dl / "direct.bin").is_file() and hashlib.sha256((miss_dl / "direct.bin").read_bytes()).hexdigest() == direct_sha,
+                 timeout=15.0, desc="direct download still works without yt-dlp")
+        wait_for(lambda: not (missing_home / "run" / "daemon.sock").exists(), timeout=10.0, desc="auto-exit after missing yt-dlp test")
+        print("[PASS] E2E 7A: mock yt-dlp routing, fallback, caching, playlists, pause/resume, delete-files, missing binary")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # --- Part B: real yt-dlp + ffmpeg integration (when available) ---
+    if shutil.which("yt-dlp") is None or shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        print("[SKIP] E2E 7B: real yt-dlp/ffmpeg/ffprobe not installed")
+        return
+
+    real_home = work / "real_yt_home"
+    real_home.mkdir(parents=True, exist_ok=True)
+    real_env = make_env(real_home)
+    real_src = work / "real_yt_src"
+    real_src.mkdir(parents=True, exist_ok=True)
+    clip_mp4 = real_src / "clip.mp4"
+    v_args = pick_video_encoder()
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
+        *v_args, str(clip_mp4),
+    ], check=True)
+    clip_bytes = clip_mp4.read_bytes()
+    real_files = {
+        "/embed.html": (b"<html><head><title>Real Embed</title></head><body><video src=\"/clip.mp4\"></video></body></html>", "text/html"),
+        "/multi.html": (b"<html><head><title>Real Pack</title></head><body><video src=\"/clip1.mp4\"></video><video src=\"/clip2.mp4\"></video></body></html>", "text/html"),
+        "/clip.mp4": (clip_bytes, "video/mp4"),
+        "/clip1.mp4": (clip_bytes, "video/mp4"),
+        "/clip2.mp4": (clip_bytes, "video/mp4"),
+    }
+
+    class RealMediaHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, head_only: bool):
+            item = real_files.get(self.path)
+            if not item:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            b, ct = item
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(b)
+
+        def do_HEAD(self):
+            self._send(True)
+
+        def do_GET(self):
+            self._send(False)
+
+    rport = free_port()
+    rsrv = RangeHTTPServer(("127.0.0.1", rport), RealMediaHandler)
+    rt = threading.Thread(target=rsrv.serve_forever, daemon=True)
+    rt.start()
+    try:
+        r_embed = f"http://127.0.0.1:{rport}/embed.html"
+        r_multi = f"http://127.0.0.1:{rport}/multi.html"
+
+        ri1 = json.loads(run_cli(["info", r_embed, "--json"], real_env, work, timeout=60).stdout)[0]
+        assert ri1["kind"] == "ytdlp" and ri1["cache_hit"] is False, ri1
+        ri2 = json.loads(run_cli(["info", r_embed, "--json"], real_env, work, timeout=30).stdout)[0]
+        assert ri2["kind"] == "ytdlp" and ri2["cache_hit"] is True, ri2
+
+        r_out = work / "real_yt_out"
+        r_out.mkdir(parents=True, exist_ok=True)
+        run_cli(["add", r_embed, "--location", str(r_out), "--filename", "real_single.mp4"], real_env, work)
+        single_mp4 = r_out / "real_single.mp4"
+        wait_for(lambda: single_mp4.is_file() and single_mp4.stat().st_size > 1000, timeout=45.0, desc="real yt-dlp single video")
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(single_mp4)],
+            capture_output=True, text=True, check=True,
+        )
+        assert any(s["codec_type"] == "video" for s in json.loads(probe.stdout)["streams"])
+
+        r_pl_one = work / "real_yt_pl_one"
+        r_pl_one.mkdir(parents=True, exist_ok=True)
+        run_cli(["add", r_multi, "--location", str(r_pl_one), "--files", "1"], real_env, work)
+        wait_for(lambda: any(p.is_file() and p.suffix == ".mp4" for p in r_pl_one.iterdir()),
+                 timeout=45.0, desc="real yt-dlp single-item playlist direct save")
+        assert not (r_pl_one / "Real Pack").exists(), "single-item real playlist must not create wrapper dir"
+
+        r_pl_all = work / "real_yt_pl_all"
+        r_pl_all.mkdir(parents=True, exist_ok=True)
+        run_cli(["add", r_multi, "--location", str(r_pl_all)], real_env, work)
+        wait_for(lambda: (r_pl_all / "Real Pack").is_dir() and len(list((r_pl_all / "Real Pack").glob("*.mp4"))) == 2,
+                 timeout=45.0, desc="real yt-dlp 2-item playlist wrapper dir")
+
+        wait_for(lambda: not (real_home / "run" / "daemon.sock").exists(), timeout=15.0, desc="auto-exit after real yt-dlp")
+        print("[PASS] E2E 7B: real yt-dlp + ffprobe single-video, cache, single-item & multi-item playlists")
+    finally:
+        rsrv.shutdown()
+        rsrv.server_close()
+
+
 def main():
     if not BIN.exists():
         print(f"Missing binary: {BIN}", file=sys.stderr)
@@ -691,6 +1105,7 @@ def main():
         ("suite4", test_4_hls_aes128_and_dash),
         ("suite5", test_5_bittorrent_v1_v2_hybrid_and_selective),
         ("suite6", test_6_tasks_edit_schedule_shutdown_remote_autodl),
+        ("suite7", test_7_ytdlp_fallback_and_integration),
     ]
     for name, fn in suites:
         home = TEST_ROOT / f"{name}_home"

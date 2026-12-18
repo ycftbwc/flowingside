@@ -9,7 +9,7 @@ Paste a link or `.torrent`, press Enter, and get your terminal back right away â
 - **Clean folders:** Single files (links, single-file torrents, streams) save directly into your folder without creating an extra wrapper directory. Multi-file torrents automatically group their files inside their own folder.
 - **Pick or skip files:** Preview what's inside any torrent first, then download only what you want or exclude junk like samples and `.nfo` files.
 - **Fast by default:** Multi-connection downloads with resume support, automatic BitTorrent tracker updates, and smart defaults with zero tuning required.
-- **All-in-one:** Handles `http://`, `https://`, `ftp://`, `ftps://`, `sftp://`, `magnet:`, `.torrent` files/URLs, and `.m3u8` / `.mpd` video streams.
+- **All-in-one:** Handles `http://`, `https://`, `ftp://`, `ftps://`, `sftp://`, `magnet:`, `.torrent` files/URLs, and `.m3u8` / `.mpd` video streams â€” and automatically hands off media sites (YouTube, Twitch, Vimeo, SoundCloud, etc.), embedded videos, playlists, and search queries to `yt-dlp` when installed.
 - **Automation built in:** Schedule downloads for later, shut down your PC when everything finishes, watch a folder for `.torrent` files, or follow RSS feeds.
 
 ---
@@ -61,7 +61,7 @@ Download `flowingside-<ver>-freebsd-amd64.pkg` from [Releases](https://github.co
 pkg add ./flowingside-*-freebsd-amd64.pkg
 ```
 
-> **Note:** Only install `ffmpeg` (`ffmpeg-free` on Fedora) if you want to save `.m3u8` (HLS) or `.mpd` (DASH) video streams. Everything else works out of the box.
+> **Note:** Optional tools: install `ffmpeg` (`ffmpeg-free` on Fedora) for `.m3u8` (HLS) / `.mpd` (DASH) video streams and merging high-quality video+audio, and install `yt-dlp` to automatically download from YouTube, Twitch, Vimeo, SoundCloud, and 1,000+ other media sites. Everything else works out of the box.
 
 <details>
 <summary>Alpine Linux, OpenBSD, NetBSD & standalone binaries</summary>
@@ -104,10 +104,14 @@ flowingside add ~/ubuntu.torrent
 # Download over SFTP or save an HLS/DASH video stream as .mp4
 flowingside add sftp://user@host/path/backup.tar.zst
 flowingside add https://example.com/video/playlist.m3u8 --filename clip.mp4
+
+# Download videos, playlists, or searches automatically via yt-dlp (if installed)
+flowingside add https://www.youtube.com/watch?v=... --filename talk.mp4
+flowingside add "ytsearch3:linux kernel talk" --files "0"
 ```
 
-- **Single file** (`https://.../archive.tar.gz`, single-file torrent, `.m3u8`/`.mpd`, SFTP): saves straight to `<folder>/<filename>`.
-- **Multi-file torrent**: creates `<folder>/<torrent-name>/` and keeps its files together inside.
+- **Single file** (`https://.../archive.tar.gz`, single-file torrent, `.m3u8`/`.mpd`, SFTP, single video, or a playlist narrowed to 1 item with `--files`): saves straight to `<folder>/<filename>`.
+- **Multi-file torrent / multi-item playlist**: creates `<folder>/<name>/` and keeps its files together inside.
 
 ### Preview what's inside before downloading
 
@@ -205,7 +209,7 @@ poll_interval_seconds = 300
 <details>
 <summary>Building from source (for developers)</summary>
 
-System dependencies: C++23 compiler (`g++` or `clang++`), `pkg-config`/`pkgconf`, `libtorrent-rasterbar` (2.x), `boost`, `libcurl`, `libssh2`, `sqlite3`, `pugixml`, `openssl`, `zlib`, `zstd`, `ffmpeg` (runtime), and `liburing` (optional on Linux).
+System dependencies: C++23 compiler (`g++` or `clang++`), `pkg-config`/`pkgconf`, `libtorrent-rasterbar` (2.x), `boost`, `libcurl`, `libssh2`, `sqlite3`, `pugixml`, `openssl`, `zlib`, `zstd`, `ffmpeg` (optional runtime), `yt-dlp` (optional runtime), and `liburing` (optional on Linux).
 
 ```bash
 python3 build.py --release       # Optimized binary -> build/flowingside

@@ -4,6 +4,7 @@
 #include "disk_writer.hpp"
 #include "json.hpp"
 #include "stream_engine.hpp"
+#include "ytdlp_engine.hpp"
 
 #include <cassert>
 #include <cstdlib>
@@ -230,6 +231,108 @@ static void test_disk_writer(const std::filesystem::path& tmp_dir) {
     std::cout << "[PASS] disk_writer\n";
 }
 
+static void test_ytdlp_helpers(const std::filesystem::path& tmp_dir) {
+    // Source classification
+    assert(classify_source("ytsearch:lofi beats") == SourceKind::YtDlp);
+    assert(classify_source("ytsearch5:kernel talk") == SourceKind::YtDlp);
+    assert(classify_source("ytsearchall:rust") == SourceKind::YtDlp);
+    assert(classify_source("ytsearchdate3:news") == SourceKind::YtDlp);
+    assert(classify_source("scsearch:ambient") == SourceKind::YtDlp);
+    assert(classify_source("ytdlp:https://example.com/page") == SourceKind::YtDlp);
+    assert(classify_source("rtmp://live.example.com/app/stream") == SourceKind::YtDlp);
+    assert(classify_source("rtsp://cam.example.com/live") == SourceKind::YtDlp);
+    assert(classify_source("https://www.youtube.com/watch?v=abc123") == SourceKind::YtDlp);
+    assert(classify_source("https://youtu.be/abc123") == SourceKind::YtDlp);
+    assert(classify_source("https://www.twitch.tv/somechannel") == SourceKind::YtDlp);
+    assert(classify_source("https://example.com/archive.tar.gz") == SourceKind::DirectUrl);
+    assert(classify_source("https://example.com/video.mp4") == SourceKind::DirectUrl);
+    assert(classify_source("https://www.youtube.com/file.zip") == SourceKind::DirectUrl);
+    assert(classify_source("https://example.com/live/playlist.m3u8") == SourceKind::Stream);
+    assert(classify_source("magnet:?xt=urn:btih:0123456789abcdef") == SourceKind::Magnet);
+    assert(classify_source("sftp://user@host/file.bin") == SourceKind::Sftp);
+    assert(strip_ytdlp_prefix("ytdlp:https://example.com/v") == "https://example.com/v");
+    assert(derive_name_from_source("ytsearch:lofi beats") == "lofi beats");
+    assert(derive_name_from_source("ytdlp:https://example.com/clip.mp4") == "clip.mp4");
+
+    // should_try_ytdlp_fallback
+    {
+        Json bin200 = Json::object();
+        bin200["status_code"] = 200;
+        bin200["content_type"] = "application/octet-stream";
+        assert(!should_try_ytdlp_fallback("https://example.com/a.bin", bin200));
+
+        Json mp4_200 = Json::object();
+        mp4_200["status_code"] = 200;
+        mp4_200["content_type"] = "video/mp4";
+        assert(!should_try_ytdlp_fallback("https://example.com/a.mp4", mp4_200));
+
+        Json html_200 = Json::object();
+        html_200["status_code"] = 200;
+        html_200["content_type"] = "text/html; charset=utf-8";
+        assert(should_try_ytdlp_fallback("https://example.com/watch", html_200));
+
+        Json html_att = Json::object();
+        html_att["status_code"] = 200;
+        html_att["content_type"] = "text/html";
+        Json hdrs = Json::object();
+        hdrs["content-disposition"] = "attachment; filename=\"page.html\"";
+        html_att["headers"] = hdrs;
+        assert(!should_try_ytdlp_fallback("https://example.com/export", html_att));
+
+        Json http_403 = Json::object();
+        http_403["status_code"] = 403;
+        http_403["content_type"] = "text/plain";
+        assert(should_try_ytdlp_fallback("https://example.com/protected", http_403));
+
+        Json err_probe = Json::object();
+        err_probe["error"] = "HTTP Error";
+        assert(should_try_ytdlp_fallback("https://example.com/fail", err_probe));
+        assert(!should_try_ytdlp_fallback("ftp://example.com/fail", err_probe));
+    }
+
+    // parse_ytdlp_progress_line
+    {
+        YtDlpProgressLine pl;
+        assert(parse_ytdlp_progress_line("FS_PROG|downloading|1024|4096|NA|512.5|6|My Title", pl));
+        assert(pl.status == "downloading");
+        assert(pl.downloaded_bytes == 1024);
+        assert(pl.total_bytes == 4096);
+        assert(pl.speed_bps == 512.5);
+        assert(pl.eta_seconds == 6);
+        assert(pl.title == "My Title");
+
+        assert(parse_ytdlp_progress_line("FS_PROG|downloading|2048|NA|8192|NA|NA|Part 1 | Part 2 | Final", pl));
+        assert(pl.downloaded_bytes == 2048);
+        assert(pl.total_bytes == 8192);
+        assert(pl.speed_bps == 0.0);
+        assert(pl.eta_seconds == -1);
+        assert(pl.title == "Part 1 | Part 2 | Final");
+
+        assert(parse_ytdlp_progress_line("FS_PROG|finished|4096|4096|NA|1000|NA|Done", pl));
+        assert(pl.status == "finished");
+        assert(pl.downloaded_bytes == 4096);
+
+        assert(!parse_ytdlp_progress_line("unrelated log line", pl));
+        assert(!parse_ytdlp_progress_line("FS_PROG|only|three|fields", pl));
+    }
+
+    // CacheDB ytdlp_meta_cache
+    {
+        CacheDB db(tmp_dir / "ytdlp_cache.db");
+        Json meta = Json::object();
+        meta["kind"] = "ytdlp";
+        meta["title"] = "Cached Video";
+        db.upsert_ytdlp_meta("ytsearch:cached", meta.dump());
+        auto got = db.get_ytdlp_meta("ytsearch:cached");
+        assert(got.has_value());
+        assert(got->get("title").as_string() == "Cached Video");
+        assert(got->get("cached_at").as_int(0) > 0);
+        assert(db.get_cache_stats().get("ytdlp_cached").as_int(0) == 1);
+    }
+
+    std::cout << "[PASS] ytdlp_helpers\n";
+}
+
 int main() {
     auto tmp_dir = std::filesystem::current_path() / "build" / "unit_tmp";
     std::error_code ec;
@@ -243,6 +346,7 @@ int main() {
     test_cache_db_and_eta_sort(tmp_dir);
     test_hls_and_dash_parsers();
     test_disk_writer(tmp_dir);
+    test_ytdlp_helpers(tmp_dir);
 
     std::filesystem::remove_all(tmp_dir, ec);
     std::cout << "ALL C++ UNIT TESTS PASSED!\n";
