@@ -288,7 +288,6 @@ jobs:
 
   netbsd:
     name: Build & Test (NetBSD amd64)
-    if: github.ref_name != 'v1.1.1'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -328,6 +327,7 @@ jobs:
       - alpine
       - freebsd
       - openbsd
+      - netbsd
     runs-on: ubuntu-latest
     permissions:
       contents: write
