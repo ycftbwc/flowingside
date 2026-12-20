@@ -844,11 +844,12 @@ bool preallocate_file(int fd, uint64_t size, bool keep_size) {
 #if defined(__linux__)
     int mode = keep_size ? FALLOC_FL_KEEP_SIZE : 0;
     if (::fallocate(fd, mode, 0, static_cast<off_t>(size)) == 0) return true;
-#elif defined(__FreeBSD__) || defined(__NetBSD__)
-    (void)keep_size;
-    if (::posix_fallocate(fd, 0, static_cast<off_t>(size)) == 0) return true;
+    if (keep_size) return true;
 #else
-    (void)keep_size;
+    if (keep_size) return true;
+#if defined(__FreeBSD__) || defined(__NetBSD__)
+    if (::posix_fallocate(fd, 0, static_cast<off_t>(size)) == 0) return true;
+#endif
 #endif
     struct stat st {};
     if (::fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < size) {

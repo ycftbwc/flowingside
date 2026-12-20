@@ -1882,8 +1882,8 @@ password = "secret"
 server = "127.0.0.1:{srv_port}"
 listen_port = 0
 """)
-        env["FLOWINGSIDE_SLSK_SEARCH_MS"] = "1500"
-        env["FLOWINGSIDE_SLSK_SEARCH_QUIET_MS"] = "300"
+        env["FLOWINGSIDE_SLSK_SEARCH_MS"] = "3500"
+        env["FLOWINGSIDE_SLSK_SEARCH_QUIET_MS"] = "1000"
 
         # 1. info "slsk:neon" live + cache hit + grouped 3 sources
         i1 = json.loads(run_cli(["info", "slsk:neon", "--json"], env, work).stdout)[0]

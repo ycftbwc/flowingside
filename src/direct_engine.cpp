@@ -157,9 +157,6 @@ struct DirectEngine::Impl {
         curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 1L);
         curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
         curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-#ifdef CURLOPT_TCP_FASTOPEN
-        curl_easy_setopt(easy, CURLOPT_TCP_FASTOPEN, 1L);
-#endif
         curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, allow_compression ? "" : nullptr);
         if (starts_with_icase(url, "https://")) {
             static const bool has_h3 = []() {
