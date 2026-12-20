@@ -1090,6 +1090,260 @@ def test_7_ytdlp_fallback_and_integration(home: Path, work: Path):
         rsrv.server_close()
 
 
+def test_8_transmission_and_aria2_rpc(home: Path, work: Path):
+    env = make_env(home)
+    cfg_dir = home / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    remote_dl = work / "remote_dl"
+    remote_dl.mkdir(parents=True, exist_ok=True)
+
+    tr_payload = b"TRANSMISSION_RPC_FILE_" * 128
+    tr_sha = hashlib.sha256(tr_payload).hexdigest()
+    a2_payload = b"ARIA2_JSONRPC_FILE_" * 128
+    a2_sha = hashlib.sha256(a2_payload).hexdigest()
+
+    http_port = free_port()
+    srv = RangeHTTPServer(
+        ("127.0.0.1", http_port),
+        make_range_handler({"/tr_file.bin": tr_payload, "/a2_file.bin": a2_payload}),
+    )
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    api_port = free_port()
+    (cfg_dir / "config.toml").write_text(f"""
+[remote]
+enabled = true
+bind = "127.0.0.1"
+port = {api_port}
+username = "admin"
+password = "pw"
+token = "tok-secret-123"
+download_dir = "{remote_dl}"
+""")
+
+    base_url = f"http://127.0.0.1:{api_port}"
+    basic_user = "Basic " + base64.b64encode(b"admin:pw").decode()
+    basic_tok = "Basic " + base64.b64encode(b"anyuser:tok-secret-123").decode()
+
+    def tr_raw(payload: dict, auth: str | None = basic_user, sid: str | None = None):
+        hdrs = {"Content-Type": "application/json"}
+        if auth:
+            hdrs["Authorization"] = auth
+        if sid:
+            hdrs["X-Transmission-Session-Id"] = sid
+        req = urllib.request.Request(f"{base_url}/transmission/rpc", data=json.dumps(payload).encode(), headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, dict(r.headers), json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            body_bytes = e.read()
+            parsed = None
+            try:
+                parsed = json.loads(body_bytes.decode())
+            except Exception:
+                parsed = body_bytes.decode("utf-8", "replace")
+            return e.code, dict(e.headers), parsed
+
+    def a2_raw(payload, method: str = "POST"):
+        req = urllib.request.Request(
+            f"{base_url}/jsonrpc",
+            data=json.dumps(payload).encode() if method == "POST" else None,
+            headers={"Content-Type": "application/json"},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, dict(r.headers), json.loads(r.read().decode()) if r.status != 204 else None
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), json.loads(e.read().decode())
+
+    try:
+        run_cli(["start"], env, work)
+
+        # ---- Transmission RPC tests ----
+        code, _, _ = tr_raw({"method": "session-get"}, auth=None, sid=None)
+        assert code == 401, f"Expected 401 without auth, got {code}"
+
+        code, hdrs, _ = tr_raw({"method": "session-get"}, auth=basic_user, sid=None)
+        assert code == 409, f"Expected 409 without session ID, got {code}"
+        sid = hdrs.get("X-Transmission-Session-Id") or hdrs.get("x-transmission-session-id")
+        assert sid and len(sid) >= 16, f"Missing X-Transmission-Session-Id: {hdrs}"
+
+        # Basic auth using token as password also works
+        code, _, sg = tr_raw({"method": "session-get", "tag": 7}, auth=basic_tok, sid=sid)
+        assert code == 200 and sg["result"] == "success" and sg["tag"] == 7, sg
+        assert sg["arguments"]["rpc-version"] >= 14 and sg["arguments"]["download-dir"] == str(remote_dl)
+        assert "units" in sg["arguments"]
+
+        code, _, ss = tr_raw({"method": "session-stats"}, sid=sid)
+        assert code == 200 and ss["result"] == "success" and "torrentCount" in ss["arguments"], ss
+
+        code, _, fs = tr_raw({"method": "free-space", "arguments": {"path": str(remote_dl)}}, sid=sid)
+        assert code == 200 and fs["result"] == "success" and fs["arguments"]["size-bytes"] > 0, fs
+
+        code, _, pt = tr_raw({"method": "port-test"}, sid=sid)
+        assert code == 200 and pt["result"] == "success" and "port-is-open" in pt["arguments"], pt
+
+        # Create multi-file .torrent and add via metainfo base64, paused with files-unwanted: [1]
+        t_path = work / "tr_pack.torrent"
+        make_v1_torrent_pure_python("TrPack", [("a.bin", b"A" * 16384), ("b.bin", b"B" * 16384)], t_path)
+        t_b64 = base64.b64encode(t_path.read_bytes()).decode()
+
+        code, _, ta = tr_raw({
+            "method": "torrent-add",
+            "tag": 42,
+            "arguments": {
+                "metainfo": t_b64,
+                "download-dir": str(remote_dl),
+                "paused": True,
+                "files-unwanted": [1],
+            },
+        }, sid=sid)
+        assert code == 200 and ta["result"] == "success" and ta["tag"] == 42, ta
+        tr_tid = ta["arguments"]["torrent-added"]["id"]
+        tr_hash = ta["arguments"]["torrent-added"]["hashString"]
+        assert len(tr_hash) == 40, tr_hash
+
+        code, _, tg = tr_raw({
+            "method": "torrent-get",
+            "arguments": {
+                "ids": [tr_tid],
+                "fields": ["id", "name", "hashString", "status", "files", "fileStats", "wanted"],
+            },
+        }, sid=sid)
+        assert code == 200 and len(tg["arguments"]["torrents"]) == 1, tg
+        tor = tg["arguments"]["torrents"][0]
+        assert tor["status"] == 0 and len(tor["files"]) == 2 and tor["wanted"] == [1, 0], tor
+
+        # Update file selection & trackerAdd, start, stop, remove
+        code, _, ts = tr_raw({
+            "method": "torrent-set",
+            "arguments": {
+                "ids": [tr_tid],
+                "files-wanted": [1],
+                "trackerAdd": ["udp://127.0.0.1:6969/announce"],
+            },
+        }, sid=sid)
+        assert code == 200 and ts["result"] == "success", ts
+
+        code, _, _ = tr_raw({"method": "torrent-start", "arguments": {"ids": [tr_tid]}}, sid=sid)
+        assert code == 200
+        code, _, _ = tr_raw({"method": "torrent-stop", "arguments": {"ids": [tr_tid]}}, sid=sid)
+        assert code == 200
+        code, _, _ = tr_raw({"method": "torrent-remove", "arguments": {"ids": [tr_tid], "delete-local-data": True}}, sid=sid)
+        assert code == 200
+
+        # Add direct HTTP URL via Transmission RPC torrent-add
+        code, _, td = tr_raw({
+            "method": "torrent-add",
+            "arguments": {"filename": f"http://127.0.0.1:{http_port}/tr_file.bin"},
+        }, sid=sid)
+        assert code == 200 and td["result"] == "success", td
+        tr_http_id = td["arguments"]["torrent-added"]["id"]
+        tr_out = remote_dl / "tr_file.bin"
+        wait_for(lambda: tr_out.is_file() and hashlib.sha256(tr_out.read_bytes()).hexdigest() == tr_sha,
+                 timeout=15.0, desc="Transmission RPC direct URL download")
+        code, _, tg2 = tr_raw({"method": "torrent-get", "arguments": {"ids": [tr_http_id]}}, sid=sid)
+        assert code == 200 and tg2["arguments"]["torrents"][0]["status"] == 6, tg2
+        assert tg2["arguments"]["torrents"][0]["percentDone"] == 1.0, tg2
+
+        # ---- aria2 JSON-RPC tests ----
+        code, hdrs, _ = a2_raw(None, method="OPTIONS")
+        assert code == 204 and (hdrs.get("Access-Control-Allow-Origin") == "*" or hdrs.get("access-control-allow-origin") == "*"), hdrs
+
+        code, _, bad = a2_raw({"jsonrpc": "2.0", "id": "u1", "method": "aria2.getVersion", "params": ["token:wrong"]})
+        assert code == 400 and bad["error"]["message"] == "Unauthorized", bad
+
+        tok = "token:tok-secret-123"
+        code, _, ver = a2_raw({"jsonrpc": "2.0", "id": "v1", "method": "aria2.getVersion", "params": [tok]})
+        assert code == 200 and ver["id"] == "v1" and "version" in ver["result"], ver
+
+        code, _, gstat = a2_raw({"jsonrpc": "2.0", "id": 2, "method": "aria2.getGlobalStat", "params": [tok]})
+        assert code == 200 and gstat["id"] == 2 and isinstance(gstat["result"]["downloadSpeed"], str), gstat
+        assert isinstance(gstat["result"]["numActive"], str) and isinstance(gstat["result"]["numStopped"], str), gstat
+
+        code, _, gopt = a2_raw({"jsonrpc": "2.0", "id": 3, "method": "aria2.getGlobalOption", "params": [tok]})
+        assert code == 200 and gopt["result"]["dir"] == str(remote_dl), gopt
+
+        code, _, lm = a2_raw({"jsonrpc": "2.0", "id": 4, "method": "system.listMethods", "params": [tok]})
+        assert code == 200 and "aria2.addUri" in lm["result"] and "aria2.addTorrent" in lm["result"], lm
+
+        # aria2.addUri downloading real file with dir + out
+        a2_dir = work / "a2_dl"
+        a2_dir.mkdir(parents=True, exist_ok=True)
+        code, _, add_u = a2_raw({
+            "jsonrpc": "2.0",
+            "id": "add1",
+            "method": "aria2.addUri",
+            "params": [tok, [f"http://127.0.0.1:{http_port}/a2_file.bin"], {"dir": str(a2_dir), "out": "aria_got.bin"}],
+        })
+        assert code == 200 and len(add_u["result"]) == 16, add_u
+        a2_gid = add_u["result"]
+        a2_out = a2_dir / "aria_got.bin"
+        wait_for(lambda: a2_out.is_file() and hashlib.sha256(a2_out.read_bytes()).hexdigest() == a2_sha,
+                 timeout=15.0, desc="aria2.addUri download")
+
+        code, _, tst = a2_raw({"jsonrpc": "2.0", "id": 5, "method": "aria2.tellStatus", "params": [tok, a2_gid]})
+        assert code == 200 and tst["result"]["status"] == "complete", tst
+        assert isinstance(tst["result"]["totalLength"], str) and tst["result"]["files"][0]["index"] == "1", tst
+        assert tst["result"]["files"][0]["path"].endswith("aria_got.bin"), tst
+
+        code, _, gf = a2_raw({"jsonrpc": "2.0", "id": 6, "method": "aria2.getFiles", "params": [tok, a2_gid]})
+        assert code == 200 and gf["result"][0]["index"] == "1", gf
+
+        # aria2.addTorrent paused + select-file, tellWaiting, remove -> tellStopped, removeDownloadResult
+        code, _, add_t = a2_raw({
+            "jsonrpc": "2.0",
+            "id": "addt",
+            "method": "aria2.addTorrent",
+            "params": [tok, t_b64, [], {"dir": str(a2_dir), "select-file": "1", "pause": "true"}],
+        })
+        assert code == 200 and len(add_t["result"]) == 16, add_t
+        t_gid = add_t["result"]
+
+        code, _, tw = a2_raw({"jsonrpc": "2.0", "id": 7, "method": "aria2.tellWaiting", "params": [tok, 0, 100]})
+        assert code == 200 and any(x["gid"] == t_gid and x["status"] == "paused" for x in tw["result"]), tw
+
+        code, _, rem = a2_raw({"jsonrpc": "2.0", "id": 8, "method": "aria2.remove", "params": [tok, t_gid]})
+        assert code == 200 and rem["result"] == t_gid, rem
+
+        code, _, tstop = a2_raw({"jsonrpc": "2.0", "id": 9, "method": "aria2.tellStopped", "params": [tok, -1, 10]})
+        assert code == 200 and any(x["gid"] == t_gid and x["status"] == "removed" for x in tstop["result"]), tstop
+
+        code, _, rdr = a2_raw({"jsonrpc": "2.0", "id": 10, "method": "aria2.removeDownloadResult", "params": [tok, t_gid]})
+        assert code == 200 and rdr["result"] == "OK", rdr
+
+        # system.multicall + JSON-RPC batch array
+        code, _, mc = a2_raw({
+            "jsonrpc": "2.0",
+            "id": "mc1",
+            "method": "system.multicall",
+            "params": [[
+                {"methodName": "aria2.getVersion", "params": [tok]},
+                {"methodName": "aria2.getGlobalStat", "params": [tok]},
+            ]],
+        })
+        assert code == 200 and len(mc["result"]) == 2 and isinstance(mc["result"][0], list), mc
+
+        code, _, batch = a2_raw([
+            {"jsonrpc": "2.0", "id": "b1", "method": "aria2.getVersion", "params": [tok]},
+            {"jsonrpc": "2.0", "id": 99, "method": "aria2.purgeDownloadResult", "params": [tok]},
+        ])
+        assert code == 200 and len(batch) == 2 and batch[0]["id"] == "b1" and batch[1]["id"] == 99 and batch[1]["result"] == "OK", batch
+
+        run_cli(["stop"], env, work)
+        wait_for(
+            lambda: not (home / "run" / "daemon.sock").exists() and not (home / "run" / "daemon.pid").exists(),
+            timeout=10.0,
+            desc="stop terminates daemon after RPC tests",
+        )
+        print("[PASS] E2E 8: Transmission RPC & aria2 JSON-RPC 2.0 full compatibility")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def main():
     if not BIN.exists():
         print(f"Missing binary: {BIN}", file=sys.stderr)
@@ -1106,6 +1360,7 @@ def main():
         ("suite5", test_5_bittorrent_v1_v2_hybrid_and_selective),
         ("suite6", test_6_tasks_edit_schedule_shutdown_remote_autodl),
         ("suite7", test_7_ytdlp_fallback_and_integration),
+        ("suite8", test_8_transmission_and_aria2_rpc),
     ]
     for name, fn in suites:
         home = TEST_ROOT / f"{name}_home"

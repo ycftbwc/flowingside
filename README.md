@@ -189,6 +189,7 @@ port = 9191
 username = ""
 password = ""
 token = ""
+# download_dir = "/home/user/Downloads"
 
 [auto_download]
 enabled = false
@@ -203,6 +204,18 @@ poll_interval_seconds = 300
 # output = "/home/user/Downloads"
 # filter = "1080p"
 ```
+
+### Control from Android & remote apps
+
+When `[remote]` is enabled, `flowingside` serves three compatible endpoints on the same port:
+
+- **Tremotesf / Transdrone / Transdroid (Transmission RPC):**
+  - URL: `http://<host>:9191/transmission/rpc`
+  - Auth: HTTP Basic (`username` + `password`, or any username + `token`)
+- **Aria2App / AriaNg (aria2 JSON-RPC 2.0):**
+  - URL: `http://<host>:9191/jsonrpc`
+  - RPC secret: `token` (falls back to `password` if `token` is empty); CORS preflight and batch calls are supported
+- **Native REST API:** `http://<host>:9191/api/v1/...` (`Authorization: Bearer <token>` or Basic auth)
 
 ---
 

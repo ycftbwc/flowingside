@@ -7,6 +7,7 @@
 #include "ipc.hpp"
 #include "json.hpp"
 #include "remote_api.hpp"
+#include "remote_compat.hpp"
 #include "sftp_engine.hpp"
 #include "stream_engine.hpp"
 #include "torrent_engine.hpp"
@@ -55,25 +56,31 @@ private:
 
     std::mutex workers_mu_;
     std::unordered_map<int64_t, std::shared_ptr<WorkerHandle>> workers_;
+    std::mutex remote_dir_mu_;
+    std::string remote_download_dir_;
     std::thread tracker_thread_;
 
     bool acquire_pid_lock();
     void release_pid_lock();
 
     Json handle_rpc(const Json& req);
-    Json handle_http(const std::string& method, const std::string& path, const Json& body);
+    HttpResponse handle_http(const HttpRequest& req);
+    RemoteCompatDeps make_remote_compat_deps();
+    std::string save_remote_torrent_bytes(const std::string& raw_bytes);
 
     int64_t enqueue_download(const std::string& source,
                              const std::string& location,
                              const std::string& caller_cwd,
                              const std::string& output_filename,
                              const std::string& selected_files,
-                             int64_t scheduled_at);
+                             int64_t scheduled_at,
+                             bool start_paused = false);
     int64_t enqueue_shutdown(int64_t delay_seconds, bool on_finish);
 
     void launch_task(const TaskRecord& task);
     bool pause_single_task(int64_t task_id);
     bool resume_single_task(int64_t task_id);
+    bool cancel_single_task(int64_t task_id);
     bool remove_single_task(int64_t task_id, bool delete_files);
     void pause_all_and_stop();
     void reap_finished_workers();

@@ -34,6 +34,7 @@ struct Config {
         std::string username;
         std::string password;
         std::string token;
+        std::string download_dir;
     } remote;
 
     struct {
@@ -45,6 +46,7 @@ struct Config {
 
     bool remote_is_active() const;
     bool auto_download_is_active() const;
+    std::filesystem::path remote_download_dir() const;
 
     static Config load_default_or_file(const std::filesystem::path& path);
     static Config load();

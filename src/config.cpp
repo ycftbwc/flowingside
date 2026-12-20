@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "common.hpp"
 
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -71,6 +72,22 @@ bool Config::auto_download_is_active() const {
            (!auto_download.watch_dirs.empty() || !auto_download.rss_feeds.empty());
 }
 
+std::filesystem::path Config::remote_download_dir() const {
+    if (!remote.download_dir.empty()) {
+        return std::filesystem::path(remote.download_dir);
+    }
+    if (const char* h = std::getenv("HOME"); h && *h) {
+        std::filesystem::path home(h);
+        std::filesystem::path dl = home / "Downloads";
+        std::error_code ec;
+        if (std::filesystem::exists(dl, ec) && std::filesystem::is_directory(dl, ec)) {
+            return dl;
+        }
+        return home;
+    }
+    return state_dir();
+}
+
 Config Config::load_default_or_file(const std::filesystem::path& path) {
     Config cfg;
     std::error_code ec;
@@ -127,6 +144,7 @@ Config Config::load_default_or_file(const std::filesystem::path& path) {
                 else if (key == "username") cfg.remote.username = unquote_toml(val);
                 else if (key == "password") cfg.remote.password = unquote_toml(val);
                 else if (key == "token") cfg.remote.token = unquote_toml(val);
+                else if (key == "download_dir") cfg.remote.download_dir = unquote_toml(val);
                 break;
             case Section::AutoDownload:
                 if (key == "enabled") cfg.auto_download.enabled = parse_toml_bool(val, false);
@@ -169,6 +187,10 @@ std::string Config::sample_toml() {
 # Linux default: "systemctl poweroff" | BSD default: "shutdown -p now"
 command = "systemctl poweroff"
 
+# [remote] serves:
+#   /api/v1/...         (native REST API)
+#   /transmission/rpc   (Transmission RPC: Tremotesf, Transdrone, Transdroid)
+#   /jsonrpc            (aria2 JSON-RPC 2.0: Aria2App, AriaNg)
 [remote]
 enabled = false
 bind = "127.0.0.1"
@@ -176,6 +198,7 @@ port = 9191
 username = ""
 password = ""
 token = ""
+# download_dir = "/home/user/Downloads"
 
 [auto_download]
 enabled = false

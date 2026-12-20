@@ -3,6 +3,8 @@
 #include "config.hpp"
 #include "disk_writer.hpp"
 #include "json.hpp"
+#include "remote_api.hpp"
+#include "remote_compat.hpp"
 #include "stream_engine.hpp"
 #include "ytdlp_engine.hpp"
 
@@ -63,6 +65,7 @@ port = 9292
 username = "admin"
 password = "secret"
 token = "tok123"
+download_dir = "/tmp/remote_dl"
 
 [auto_download]
 enabled = true
@@ -83,6 +86,8 @@ filter = "1080p"
     assert(cfg.remote_is_active());
     assert(cfg.remote.port == 9292);
     assert(cfg.remote.token == "tok123");
+    assert(cfg.remote.download_dir == "/tmp/remote_dl");
+    assert(cfg.remote_download_dir() == std::filesystem::path("/tmp/remote_dl"));
     assert(cfg.auto_download_is_active());
     assert(cfg.auto_download.poll_interval_seconds == 60);
     assert(cfg.auto_download.watch_dirs.size() == 1);
@@ -102,8 +107,8 @@ static void test_paths_and_selection() {
     auto d1 = resolve_download_dir(std::nullopt, "/home/user/dl", "archive.tar.gz");
     assert(d1 == std::filesystem::path("/home/user/dl/archive.tar.gz"));
 
-    auto d2 = resolve_download_dir(std::string("/mnt/data"), "/home/user/dl", "../evil/file.zip");
-    assert(d2 == std::filesystem::path("/mnt/data/_evil_file.zip"));
+    auto d2 = resolve_download_dir(std::string("/nonexistent_fs_mnt/data"), "/home/user/dl", "../evil/file.zip");
+    assert(d2 == std::filesystem::path("/nonexistent_fs_mnt/data/_evil_file.zip"));
 
     std::vector<std::string> files = {"README.md", "video/ep01.mkv", "video/ep02.mkv", "subs/ep01.srt"};
     auto sel1 = parse_file_selection("0,2", files);
@@ -333,6 +338,57 @@ static void test_ytdlp_helpers(const std::filesystem::path& tmp_dir) {
     std::cout << "[PASS] ytdlp_helpers\n";
 }
 
+static void test_remote_compat_helpers() {
+    // GID conversion
+    assert(task_id_to_gid(1) == "0000000000000001");
+    assert(task_id_to_gid(42) == "000000000000002a");
+    assert(gid_to_task_id("0000000000000001") == 1);
+    assert(gid_to_task_id("000000000000002a") == 42);
+    assert(gid_to_task_id("0123456789abcdef") == static_cast<int64_t>(0x0123456789abcdefULL));
+    assert(!gid_to_task_id("").has_value());
+    assert(!gid_to_task_id("0000000000000000").has_value());
+    assert(!gid_to_task_id("zzzz").has_value());
+
+    // aria2 1-based select-file -> 0-based flowingside spec
+    assert(aria2_select_file_to_spec("") == "");
+    assert(aria2_select_file_to_spec("1") == "0");
+    assert(aria2_select_file_to_spec("1,3-5") == "0,2-4");
+    assert(aria2_select_file_to_spec("0,bad,2") == "1");
+
+    // Status mappings
+    assert(task_status_to_transmission("paused") == 0);
+    assert(task_status_to_transmission("cancelled") == 0);
+    assert(task_status_to_transmission("failed") == 0);
+    assert(task_status_to_transmission("queued") == 3);
+    assert(task_status_to_transmission("scheduled") == 3);
+    assert(task_status_to_transmission("downloading") == 4);
+    assert(task_status_to_transmission("probing") == 4);
+    assert(task_status_to_transmission("completed") == 6);
+
+    assert(task_status_to_aria2("downloading") == "active");
+    assert(task_status_to_aria2("probing") == "active");
+    assert(task_status_to_aria2("queued") == "waiting");
+    assert(task_status_to_aria2("scheduled") == "waiting");
+    assert(task_status_to_aria2("paused") == "paused");
+    assert(task_status_to_aria2("completed") == "complete");
+    assert(task_status_to_aria2("failed") == "error");
+    assert(task_status_to_aria2("cancelled") == "removed");
+
+    // HTTP chunked decoder
+    std::string decoded;
+    bool incomplete = false;
+    assert(decode_http_chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", decoded, incomplete));
+    assert(decoded == "hello world" && !incomplete);
+
+    assert(!decode_http_chunked("5\r\nhel", decoded, incomplete));
+    assert(incomplete);
+
+    assert(!decode_http_chunked("zz\r\nbad\r\n0\r\n\r\n", decoded, incomplete));
+    assert(!incomplete);
+
+    std::cout << "[PASS] remote_compat_helpers\n";
+}
+
 int main() {
     auto tmp_dir = std::filesystem::current_path() / "build" / "unit_tmp";
     std::error_code ec;
@@ -347,6 +403,7 @@ int main() {
     test_hls_and_dash_parsers();
     test_disk_writer(tmp_dir);
     test_ytdlp_helpers(tmp_dir);
+    test_remote_compat_helpers();
 
     std::filesystem::remove_all(tmp_dir, ec);
     std::cout << "ALL C++ UNIT TESTS PASSED!\n";

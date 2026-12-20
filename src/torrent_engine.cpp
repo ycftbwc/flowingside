@@ -919,6 +919,65 @@ bool TorrentEngine::update_file_selection(int64_t task_id, const std::string& se
     return true;
 }
 
+bool TorrentEngine::set_file_wanted(int64_t task_id,
+                                    const std::vector<int>& wanted_indices,
+                                    const std::vector<int>& unwanted_indices,
+                                    std::string* out_selected_spec) {
+    lt::torrent_handle h;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        auto it = impl_->by_task_id.find(task_id);
+        if (it == impl_->by_task_id.end()) return false;
+        h = it->second;
+    }
+    if (!h.is_valid()) return false;
+    auto tf = h.torrent_file();
+    if (!tf) return false;
+    const auto& fs = tf->files();
+    int n = fs.num_files();
+    if (n <= 0) return false;
+
+    std::vector<lt::download_priority_t> prios = h.get_file_priorities();
+    if (static_cast<int>(prios.size()) != n) {
+        prios.assign(n, lt::default_priority);
+    }
+    for (int i = 0; i < n; ++i) {
+        if (fs.pad_file_at(lt::file_index_t(i))) {
+            prios[i] = lt::dont_download;
+        }
+    }
+    for (int idx : wanted_indices) {
+        if (idx >= 0 && idx < n && !fs.pad_file_at(lt::file_index_t(idx))) {
+            prios[idx] = lt::default_priority;
+        }
+    }
+    for (int idx : unwanted_indices) {
+        if (idx >= 0 && idx < n) {
+            prios[idx] = lt::dont_download;
+        }
+    }
+    h.prioritize_files(prios);
+
+    std::ostringstream oss;
+    bool first = true;
+    for (int i = 0; i < n; ++i) {
+        if (!fs.pad_file_at(lt::file_index_t(i)) && prios[i] != lt::dont_download) {
+            if (!first) oss << ',';
+            oss << i;
+            first = false;
+        }
+    }
+    std::string spec = oss.str();
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (auto hit = impl_->by_handle.find(h); hit != impl_->by_handle.end()) {
+            hit->second.selected_files = spec;
+        }
+    }
+    if (out_selected_spec) *out_selected_spec = std::move(spec);
+    return true;
+}
+
 bool TorrentEngine::add_tracker_to_task(int64_t task_id, const std::string& tracker_url) {
     lt::torrent_handle h;
     {
@@ -931,6 +990,146 @@ bool TorrentEngine::add_tracker_to_task(int64_t task_id, const std::string& trac
     h.add_tracker(lt::announce_entry(tracker_url));
     h.force_reannounce();
     return true;
+}
+
+bool TorrentEngine::reannounce_task(int64_t task_id) {
+    lt::torrent_handle h;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        auto it = impl_->by_task_id.find(task_id);
+        if (it == impl_->by_task_id.end()) return false;
+        h = it->second;
+    }
+    if (!h.is_valid()) return false;
+    h.force_reannounce();
+    return true;
+}
+
+bool TorrentEngine::verify_task(int64_t task_id) {
+    lt::torrent_handle h;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        auto it = impl_->by_task_id.find(task_id);
+        if (it == impl_->by_task_id.end()) return false;
+        h = it->second;
+    }
+    if (!h.is_valid()) return false;
+    h.force_recheck();
+    return true;
+}
+
+Json TorrentEngine::get_task_details(int64_t task_id, const std::string& source_fallback) const {
+    lt::torrent_handle h;
+    std::string cached_hash;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        auto it = impl_->by_task_id.find(task_id);
+        if (it != impl_->by_task_id.end()) {
+            h = it->second;
+            if (auto hit = impl_->by_handle.find(h); hit != impl_->by_handle.end()) {
+                cached_hash = hit->second.info_hash;
+            }
+        }
+    }
+
+    Json out = Json::object();
+    out["files"] = Json::array();
+    out["trackers"] = Json::array();
+    out["web_seeds"] = Json::array();
+
+    if (h.is_valid()) {
+        lt::torrent_status st = h.status();
+        std::string ih = primary_hash_hex(st.info_hashes);
+        if (ih.empty()) ih = cached_hash;
+        out["info_hash"] = ih;
+        out["upload_speed_bps"] = static_cast<double>(st.upload_payload_rate);
+        out["peers"] = st.num_peers;
+        out["seeds"] = st.num_seeds;
+
+        int peers_sending = 0;
+        int peers_getting = 0;
+        std::vector<lt::peer_info> pinfos;
+        h.get_peer_info(pinfos);
+        for (const auto& pi : pinfos) {
+            if (pi.payload_down_speed > 0) ++peers_sending;
+            if (pi.payload_up_speed > 0) ++peers_getting;
+        }
+        out["peers_sending"] = peers_sending;
+        out["peers_getting"] = peers_getting;
+
+        Json trks = Json::array();
+        for (const auto& ae : h.trackers()) {
+            Json tj = Json::object();
+            tj["url"] = ae.url;
+            tj["tier"] = static_cast<int>(ae.tier);
+            trks.push_back(std::move(tj));
+        }
+        out["trackers"] = std::move(trks);
+
+        Json ws = Json::array();
+        for (const auto& u : h.url_seeds()) ws.push_back(u);
+        out["web_seeds"] = std::move(ws);
+
+        auto tf = h.torrent_file();
+        if (tf) {
+            out["is_private"] = tf->priv();
+            out["piece_count"] = tf->num_pieces();
+            out["piece_size"] = tf->piece_length();
+            out["magnet_uri"] = lt::make_magnet_uri(*tf);
+
+            const auto& fs = tf->files();
+            int n = fs.num_files();
+            std::vector<int64_t> fp;
+            h.file_progress(fp);
+            std::vector<lt::download_priority_t> prios = h.get_file_priorities();
+            Json files = Json::array();
+            for (int i = 0; i < n; ++i) {
+                lt::file_index_t idx(i);
+                if (fs.pad_file_at(idx)) continue;
+                int64_t sz = static_cast<int64_t>(fs.file_size(idx));
+                int64_t comp = (i < static_cast<int>(fp.size())) ? fp[i] : 0;
+                bool wanted = (i < static_cast<int>(prios.size())) ? (prios[i] != lt::dont_download) : true;
+                int prio_int = (i < static_cast<int>(prios.size())) ? static_cast<int>(static_cast<uint8_t>(prios[i])) : 4;
+                Json fj = Json::object();
+                fj["index"] = i;
+                fj["path"] = fs.file_path(idx);
+                fj["size"] = sz;
+                fj["completed"] = comp;
+                fj["wanted"] = wanted;
+                fj["priority"] = prio_int;
+                files.push_back(std::move(fj));
+            }
+            out["files"] = std::move(files);
+        }
+        return out;
+    }
+
+    if (auto meta = impl_->db.find_torrent_meta_by_source(source_fallback)) {
+        std::string ih = !meta->info_hash_v1.empty() ? meta->info_hash_v1 : meta->info_hash_v2;
+        out["info_hash"] = ih;
+        out["is_private"] = meta->is_private;
+        out["piece_count"] = meta->num_pieces;
+        out["piece_size"] = meta->piece_length;
+        out["magnet_uri"] = meta->magnet_uri;
+        try {
+            Json f_arr = Json::parse(meta->files_json);
+            Json files = Json::array();
+            for (const auto& f : f_arr.as_array()) {
+                Json fj = Json::object();
+                fj["index"] = f.get("index").as_int(0);
+                fj["path"] = f.get("path").as_string();
+                fj["size"] = f.get("size").as_int(0);
+                fj["completed"] = 0;
+                fj["wanted"] = true;
+                fj["priority"] = 4;
+                files.push_back(std::move(fj));
+            }
+            out["files"] = std::move(files);
+        } catch (...) {}
+        try { out["trackers"] = Json::parse(meta->trackers_json); } catch (...) {}
+        try { out["web_seeds"] = Json::parse(meta->web_seeds_json); } catch (...) {}
+    }
+    return out;
 }
 
 Json TorrentEngine::probe_torrent(const std::string& source, int timeout_ms) {

@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <thread>
 
@@ -136,9 +137,13 @@ int Daemon::run() {
     }
 
     if (cfg_.remote_is_active()) {
-        remote_ = std::make_unique<RemoteApi>(cfg_, [this](const std::string& m, const std::string& p, const Json& b) {
+        {
+            std::lock_guard<std::mutex> lk(remote_dir_mu_);
+            remote_download_dir_ = cfg_.remote_download_dir().string();
+        }
+        remote_ = std::make_unique<RemoteApi>(cfg_, [this](const HttpRequest& req) {
             last_activity_ms_.store(now_ms());
-            return handle_http(m, p, b);
+            return handle_http(req);
         });
         remote_->start();
     }
@@ -206,7 +211,8 @@ int64_t Daemon::enqueue_download(const std::string& source,
                                  const std::string& caller_cwd,
                                  const std::string& output_filename,
                                  const std::string& selected_files,
-                                 int64_t scheduled_at) {
+                                 int64_t scheduled_at,
+                                 bool start_paused) {
     TaskRecord t;
     SourceKind kind = classify_source(source);
     switch (kind) {
@@ -236,14 +242,64 @@ int64_t Daemon::enqueue_download(const std::string& source,
     t.selected_files = selected_files;
     t.created_at = now_unix();
     t.scheduled_at = scheduled_at;
-    t.status = (scheduled_at > t.created_at) ? "scheduled" : "queued";
+    if (start_paused) {
+        t.status = "paused";
+    } else {
+        t.status = (scheduled_at > t.created_at) ? "scheduled" : "queued";
+    }
 
     int64_t id = db_->create_task(t);
     t.id = id;
-    if (t.status == "queued") {
+    if (start_paused && t.type == "torrent") {
+        std::string err;
+        if (!torrent_->add_task(t, err)) {
+            t.status = "failed";
+            t.error_msg = err;
+            db_->update_task(t);
+        }
+    } else if (t.status == "queued") {
         launch_task(t);
     }
     return id;
+}
+
+std::string Daemon::save_remote_torrent_bytes(const std::string& raw_bytes) {
+    if (raw_bytes.empty()) return "";
+    std::error_code ec;
+    auto dir = cache_dir() / "remote_torrents";
+    std::filesystem::create_directories(dir, ec);
+    auto path = dir / (sha256_hex(raw_bytes) + ".torrent");
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return "";
+    out.write(raw_bytes.data(), static_cast<std::streamsize>(raw_bytes.size()));
+    out.close();
+    return path.string();
+}
+
+bool Daemon::cancel_single_task(int64_t task_id) {
+    auto cur = db_->get_task(task_id);
+    if (!cur) return false;
+    if (cur->type == "torrent") {
+        torrent_->remove_task(task_id, false);
+    } else {
+        std::shared_ptr<WorkerHandle> wh;
+        {
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            if (auto it = workers_.find(task_id); it != workers_.end()) wh = it->second;
+        }
+        if (wh) {
+            wh->cancel_flag.store(true);
+            if (wh->thread.joinable()) wh->thread.join();
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            workers_.erase(task_id);
+        }
+    }
+    TaskRecord upd = *cur;
+    upd.status = "cancelled";
+    upd.speed_bps = 0.0;
+    if (upd.finished_at == 0) upd.finished_at = now_unix();
+    db_->update_task(upd);
+    return true;
 }
 
 int64_t Daemon::enqueue_shutdown(int64_t delay_seconds, bool on_finish) {
@@ -692,6 +748,7 @@ Json Daemon::build_status_response() {
         {"enabled", Json(remote_ && remote_->is_running())},
         {"bind", Json(cfg_.remote.bind)},
         {"port", Json(remote_ ? remote_->port() : cfg_.remote.port)},
+        {"endpoints", Json(JsonArray{Json("/api/v1"), Json("/transmission/rpc"), Json("/jsonrpc")})},
     });
     resp["auto_download"] = Json(JsonObject{
         {"enabled", Json(cfg_.auto_download_is_active())},
@@ -843,25 +900,138 @@ Json Daemon::handle_rpc(const Json& req) {
     return resp;
 }
 
-Json Daemon::handle_http(const std::string& method, const std::string& path, const Json& body) {
-    if (method == "GET" && path == "/api/v1/status") return build_status_response();
-    if (method == "GET" && path == "/api/v1/tasks") return build_tasks_response();
+RemoteCompatDeps Daemon::make_remote_compat_deps() {
+    RemoteCompatDeps d;
+    d.get_download_dir = [this]() {
+        std::lock_guard<std::mutex> lk(remote_dir_mu_);
+        return remote_download_dir_.empty() ? cfg_.remote_download_dir().string() : remote_download_dir_;
+    };
+    d.set_download_dir = [this](const std::string& dir) {
+        std::lock_guard<std::mutex> lk(remote_dir_mu_);
+        remote_download_dir_ = dir;
+    };
+    d.get_session_id = [this]() {
+        return remote_ ? remote_->session_id() : std::string();
+    };
+    d.get_listen_port = [this]() {
+        return torrent_ ? static_cast<int>(torrent_->get_status_info().get("listen_port").as_int(0)) : 0;
+    };
+    d.get_dht_enabled = [this]() {
+        return torrent_ ? torrent_->get_status_info().get("dht_enabled").as_bool(true) : true;
+    };
+    d.check_secret_token = [this](const std::string& tok) {
+        return remote_ && remote_->check_secret_token(tok);
+    };
+    d.list_tasks = [this]() { return db_->list_tasks(); };
+    d.get_task = [this](int64_t id) { return db_->get_task(id); };
+    d.get_torrent_details = [this](int64_t id, const std::string& src) {
+        return torrent_ ? torrent_->get_task_details(id, src) : Json::object();
+    };
+    d.save_torrent_bytes = [this](const std::string& raw) {
+        return save_remote_torrent_bytes(raw);
+    };
+    d.enqueue_download = [this](const std::string& src, const std::string& loc,
+                                const std::string& out_fn, const std::string& sel, bool paused) {
+        std::string base_loc = loc;
+        if (base_loc.empty()) {
+            std::lock_guard<std::mutex> lk(remote_dir_mu_);
+            base_loc = remote_download_dir_.empty() ? cfg_.remote_download_dir().string() : remote_download_dir_;
+        }
+        return enqueue_download(src, base_loc, base_loc, out_fn, sel, 0, paused);
+    };
+    d.pause_task = [this](int64_t id) { return pause_single_task(id); };
+    d.resume_task = [this](int64_t id) { return resume_single_task(id); };
+    d.cancel_task = [this](int64_t id) { return cancel_single_task(id); };
+    d.remove_task = [this](int64_t id, bool del_files) { return remove_single_task(id, del_files); };
+    d.delete_task_record = [this](int64_t id) { return db_->delete_task(id); };
+    d.set_torrent_files_wanted = [this](int64_t id, const std::vector<int>& wanted,
+                                        const std::vector<int>& unwanted) {
+        std::string spec;
+        if (!torrent_->set_file_wanted(id, wanted, unwanted, &spec)) return false;
+        if (auto cur = db_->get_task(id)) {
+            TaskRecord upd = *cur;
+            upd.selected_files = spec;
+            db_->update_task(upd);
+        }
+        return true;
+    };
+    d.set_task_selected_files = [this](int64_t id, const std::string& spec) {
+        auto cur = db_->get_task(id);
+        if (!cur) return false;
+        TaskRecord upd = *cur;
+        upd.selected_files = spec;
+        if (upd.type == "torrent") torrent_->update_file_selection(id, spec);
+        return db_->update_task(upd);
+    };
+    d.set_task_location = [this](int64_t id, const std::string& loc) {
+        auto cur = db_->get_task(id);
+        if (!cur) return false;
+        TaskRecord upd = *cur;
+        upd.location = loc;
+        return db_->update_task(upd);
+    };
+    d.add_tracker = [this](int64_t id, const std::string& url) {
+        return torrent_ && torrent_->add_tracker_to_task(id, url);
+    };
+    d.reannounce_task = [this](int64_t id) {
+        return torrent_ && torrent_->reannounce_task(id);
+    };
+    d.verify_task = [this](int64_t id) {
+        return torrent_ && torrent_->verify_task(id);
+    };
+    d.request_stop = [this]() { pause_all_and_stop(); };
+    return d;
+}
+
+HttpResponse Daemon::handle_http(const HttpRequest& req) {
+    const std::string& method = req.method;
+    const std::string& path = req.path;
+
+    if (path == "/transmission/rpc" || path == "/transmission/rpc/") {
+        return handle_transmission_rpc(req, make_remote_compat_deps());
+    }
+    if (path == "/jsonrpc" || path == "/jsonrpc/" || path == "/rpc") {
+        return handle_aria2_jsonrpc(req, make_remote_compat_deps());
+    }
+
+    Json body = Json::object();
+    if (!trim(req.raw_body).empty()) {
+        try {
+            body = Json::parse(req.raw_body);
+        } catch (const std::exception& e) {
+            Json err = Json::object();
+            err["error"] = std::string("Invalid JSON: ") + e.what();
+            return HttpResponse::json(err, 400);
+        }
+    }
+
+    auto to_http = [](Json r) -> HttpResponse {
+        int code = 200;
+        if (r.contains("_http_status")) {
+            code = static_cast<int>(r.get("_http_status").as_int(200));
+            r.as_object_mut().erase("_http_status");
+        }
+        return HttpResponse::json(r, code);
+    };
+
+    if (method == "GET" && path == "/api/v1/status") return to_http(build_status_response());
+    if (method == "GET" && path == "/api/v1/tasks") return to_http(build_tasks_response());
     if (method == "POST" && path == "/api/v1/tasks") {
-        Json req = body;
-        req["cmd"] = "add";
-        Json r = handle_rpc(req);
+        Json rpc = body;
+        rpc["cmd"] = "add";
+        Json r = handle_rpc(rpc);
         r["_http_status"] = 201;
-        return r;
+        return to_http(std::move(r));
     }
     if (method == "POST" && path == "/api/v1/info") {
-        Json req = body;
-        req["cmd"] = "info";
-        return handle_rpc(req);
+        Json rpc = body;
+        rpc["cmd"] = "info";
+        return to_http(handle_rpc(rpc));
     }
     if (method == "POST" && path == "/api/v1/stop") {
-        Json req = Json::object();
-        req["cmd"] = "stop";
-        return handle_rpc(req);
+        Json rpc = Json::object();
+        rpc["cmd"] = "stop";
+        return to_http(handle_rpc(rpc));
     }
 
     // /api/v1/tasks/:id[/action]
@@ -874,48 +1044,45 @@ Json Daemon::handle_http(const std::string& method, const std::string& path, con
         int64_t id = 0;
         try { id = std::stoll(id_s); } catch (...) {
             Json e = Json::object();
-            e["_http_status"] = 400;
             e["error"] = "Invalid task id";
-            return e;
+            return HttpResponse::json(e, 400);
         }
         if (method == "GET" && action.empty()) {
             auto t = db_->get_task(id);
             if (!t) {
                 Json e = Json::object();
-                e["_http_status"] = 404;
                 e["error"] = "Not found";
-                return e;
+                return HttpResponse::json(e, 404);
             }
-            return task_to_json(*t, now_unix());
+            return HttpResponse::json(task_to_json(*t, now_unix()), 200);
         }
         if (method == "DELETE" && action.empty()) {
-            Json req = Json::object();
-            req["cmd"] = "remove";
+            Json rpc = Json::object();
+            rpc["cmd"] = "remove";
             Json ids = Json::array();
             ids.push_back(id);
-            req["ids"] = std::move(ids);
-            return handle_rpc(req);
+            rpc["ids"] = std::move(ids);
+            return to_http(handle_rpc(rpc));
         }
         if (method == "PATCH" && action.empty()) {
-            Json req = body;
-            req["cmd"] = "edit";
-            req["id"] = id;
-            return handle_rpc(req);
+            Json rpc = body;
+            rpc["cmd"] = "edit";
+            rpc["id"] = id;
+            return to_http(handle_rpc(rpc));
         }
         if (method == "POST" && (action == "pause" || action == "resume")) {
-            Json req = Json::object();
-            req["cmd"] = action;
+            Json rpc = Json::object();
+            rpc["cmd"] = action;
             Json ids = Json::array();
             ids.push_back(id);
-            req["ids"] = std::move(ids);
-            return handle_rpc(req);
+            rpc["ids"] = std::move(ids);
+            return to_http(handle_rpc(rpc));
         }
     }
 
     Json e = Json::object();
-    e["_http_status"] = 404;
     e["error"] = "Endpoint not found";
-    return e;
+    return HttpResponse::json(e, 404);
 }
 
 }  // namespace fs_app

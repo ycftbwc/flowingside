@@ -47,7 +47,14 @@ public:
     bool resume_task(int64_t task_id);
     bool remove_task(int64_t task_id, bool delete_files);
     bool update_file_selection(int64_t task_id, const std::string& selected_files_spec);
+    bool set_file_wanted(int64_t task_id,
+                         const std::vector<int>& wanted_indices,
+                         const std::vector<int>& unwanted_indices,
+                         std::string* out_selected_spec = nullptr);
     bool add_tracker_to_task(int64_t task_id, const std::string& tracker_url);
+    bool reannounce_task(int64_t task_id);
+    bool verify_task(int64_t task_id);
+    Json get_task_details(int64_t task_id, const std::string& source_fallback) const;
 
     // Probe metadata for `flowingside info` (uses cache first; fetches magnet metadata if needed)
     Json probe_torrent(const std::string& source, int timeout_ms = 12000);
