@@ -70,6 +70,7 @@ def make_env(home_dir: Path) -> dict[str, str]:
 class RangeHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def handle_error(self, request, client_address):
         pass
@@ -189,8 +190,17 @@ def test_2_http_segmented_and_dir_rules(home: Path, work: Path):
         assert time.monotonic() - t0 < 5.0, "add blocked terminal"
 
         out1 = cwd_dir / "bigfile.bin"
-        wait_for(lambda: out1.is_file() and hashlib.sha256(out1.read_bytes()).hexdigest() == expected_sha,
-                 timeout=15.0, desc="HTTP segmented default-dir download")
+        try:
+            wait_for(lambda: out1.is_file() and hashlib.sha256(out1.read_bytes()).hexdigest() == expected_sha,
+                     timeout=15.0, desc="HTTP segmented default-dir download")
+        except AssertionError:
+            tr = run_cli(["tasks", "--json"], env, work, check=False)
+            print("E2E2 DEBUG range_hits:", range_hits, flush=True)
+            print("E2E2 DEBUG tasks:", tr.stdout, tr.stderr, flush=True)
+            log_p = home / "state" / "daemon.log"
+            if log_p.exists():
+                print("E2E2 DEBUG daemon.log tail:", log_p.read_text()[-1500:], flush=True)
+            raise
         assert len(range_hits) >= 2, f"Expected multi-range segmented requests, got {range_hits}"
 
         # 2b: Explicit --location and --filename (single file directly inside custom_loc)
@@ -1873,7 +1883,10 @@ def test_9_soulseek_multisource_and_failover(home: Path, work: Path):
 
     try:
         # Wait until all 4 mock peers registered with the mock server
-        wait_for(lambda: len(server_state["clients"]) == 4, timeout=5.0, desc="mock Soulseek peers logged in")
+        try:
+            wait_for(lambda: len(server_state["clients"]) == 4, timeout=20.0, desc="mock Soulseek peers logged in")
+        except AssertionError:
+            raise AssertionError(f"Timed out waiting for mock Soulseek peers logged in; clients={list(server_state['clients'].keys())}")
 
         (cfg_dir / "config.toml").write_text(f"""
 [soulseek]

@@ -567,8 +567,7 @@ bool DirectEngine::download(const TaskRecord& task,
             workers.push_back(std::move(w));
         }
     } else if (accept_ranges && total_size >= 512ULL * 1024 && max_conns > 1) {
-        int n = std::min<int>(max_conns, static_cast<int>(total_size / (256 * 1024)));
-        n = std::max(1, n);
+        int n = std::min<int>(max_conns, std::max<int>(2, static_cast<int>(total_size / (512 * 1024))));
         uint64_t chunk = total_size / static_cast<uint64_t>(n);
         for (int i = 0; i < n; ++i) {
             auto w = std::make_unique<SegWorker>();
