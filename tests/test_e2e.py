@@ -1946,8 +1946,9 @@ listen_port = 0
         wait_for(lambda: ind_out.is_file() and hashlib.sha256(ind_out.read_bytes()).hexdigest() == track_sha,
                  timeout=20.0, desc="Soulseek indirect PierceFireWall F transfer")
 
-        # 6. Wait for auto-exit
-        wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=10.0, desc="auto-exit after Soulseek tests")
+        # 6. Wait for full auto-exit (both socket and pid lock removed after WAL checkpoint)
+        wait_for(lambda: not (home / "run" / "daemon.sock").exists() and not (home / "run" / "daemon.pid").exists(),
+                 timeout=10.0, desc="auto-exit after Soulseek tests")
         print("[PASS] E2E 9: Soulseek multi-source grouping, failover, byte-offset resume, album --files, browse, indirect F")
     finally:
         stop_ev.set()
@@ -1982,6 +1983,7 @@ def main():
         work.mkdir(parents=True, exist_ok=True)
         fn(home, work)
 
+    shutil.rmtree(TEST_ROOT, ignore_errors=True)
     print("\nALL E2E TESTS PASSED!")
     return 0
 
