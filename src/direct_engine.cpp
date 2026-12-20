@@ -1,6 +1,7 @@
 #include "direct_engine.hpp"
 #include "common.hpp"
 #include "disk_writer.hpp"
+#include "version.hpp"
 
 #include <curl/curl.h>
 
@@ -64,12 +65,9 @@ int default_port_for_scheme(const std::string& scheme) {
 size_t probe_header_cb(char* buf, size_t size, size_t nitems, void* ud) {
     auto* hdrs = static_cast<Json*>(ud);
     size_t n = size * nitems;
-    std::string line(buf, n);
-    size_t colon = line.find(':');
-    if (colon != std::string::npos) {
-        std::string k = to_lower(trim(line.substr(0, colon)));
-        std::string v = trim(line.substr(colon + 1));
-        (*hdrs)[k] = v;
+    std::string k, v;
+    if (parse_http_header_line(std::string_view(buf, n), k, v)) {
+        (*hdrs)[k] = std::move(v);
     }
     return n;
 }
@@ -95,13 +93,10 @@ size_t mem_write_cb(char* ptr, size_t size, size_t nmemb, void* ud) {
 size_t mem_hdr_cb(char* ptr, size_t size, size_t nitems, void* ud) {
     auto* ctx = static_cast<MemFetchCtx*>(ud);
     size_t n = size * nitems;
-    std::string line(ptr, n);
-    size_t colon = line.find(':');
-    if (colon != std::string::npos) {
-        std::string k = to_lower(trim(line.substr(0, colon)));
-        std::string v = trim(line.substr(colon + 1));
-        if (k == "etag" && ctx->etag) *ctx->etag = v;
-        else if (k == "last-modified" && ctx->last_mod) *ctx->last_mod = v;
+    std::string k, v;
+    if (parse_http_header_line(std::string_view(ptr, n), k, v)) {
+        if (k == "etag" && ctx->etag) *ctx->etag = std::move(v);
+        else if (k == "last-modified" && ctx->last_mod) *ctx->last_mod = std::move(v);
     }
     return n;
 }
@@ -148,20 +143,24 @@ struct DirectEngine::Impl {
         }
     }
 
-    void configure_easy_common(CURL* easy, const std::string& url) {
+    void configure_easy_common(CURL* easy, const std::string& url, bool allow_compression = true) {
         curl_easy_setopt(easy, CURLOPT_URL, url.c_str());
         curl_easy_setopt(easy, CURLOPT_SHARE, share);
         curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 10L);
-        curl_easy_setopt(easy, CURLOPT_USERAGENT, "flowingside/1.0");
+        curl_easy_setopt(easy, CURLOPT_USERAGENT, kUserAgent);
         curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
         curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1024L);
         curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME, 30L);
         curl_easy_setopt(easy, CURLOPT_BUFFERSIZE, 512L * 1024L);
+        curl_easy_setopt(easy, CURLOPT_DNS_CACHE_TIMEOUT, 300L);
         curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 1L);
         curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
         curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "");  // transparent decompression for non-range if needed
+#ifdef CURLOPT_TCP_FASTOPEN
+        curl_easy_setopt(easy, CURLOPT_TCP_FASTOPEN, 1L);
+#endif
+        curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, allow_compression ? "" : nullptr);
         if (starts_with_icase(url, "https://")) {
             static const bool has_h3 = []() {
 #ifdef CURL_VERSION_HTTP3
@@ -190,6 +189,78 @@ struct DirectEngine::Impl {
 
 DirectEngine::DirectEngine(CacheDB& db) : impl_(std::make_unique<Impl>(db)) {}
 DirectEngine::~DirectEngine() = default;
+
+void DirectEngine::configure_easy(void* curl_easy, const std::string& url, bool allow_compression) const {
+    impl_->configure_easy_common(static_cast<CURL*>(curl_easy), url, allow_compression);
+}
+
+std::vector<bool> DirectEngine::fetch_memory_batch(const std::vector<std::string>& urls,
+                                                   std::vector<std::string>& out_bodies,
+                                                   std::string* first_err) {
+    out_bodies.assign(urls.size(), "");
+    std::vector<bool> ok(urls.size(), false);
+    if (urls.empty()) return ok;
+
+    CURLM* multi = curl_multi_init();
+    if (!multi) {
+        if (first_err) *first_err = "curl_multi_init failed";
+        return ok;
+    }
+    curl_multi_setopt(multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+    curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, 32L);
+
+    struct BatchItem {
+        size_t idx = 0;
+        MemFetchCtx ctx{};
+        CURL* easy = nullptr;
+    };
+    std::vector<BatchItem> items(urls.size());
+    for (size_t i = 0; i < urls.size(); ++i) {
+        items[i].idx = i;
+        items[i].ctx = {&out_bodies[i], nullptr, nullptr};
+        CURL* e = curl_easy_init();
+        if (!e) continue;
+        items[i].easy = e;
+        impl_->configure_easy_common(e, urls[i], true);
+        curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, 25000L);
+        curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, mem_write_cb);
+        curl_easy_setopt(e, CURLOPT_WRITEDATA, &items[i].ctx);
+        curl_easy_setopt(e, CURLOPT_PRIVATE, &items[i]);
+        curl_multi_add_handle(multi, e);
+    }
+
+    int still_running = 0;
+    do {
+        curl_multi_perform(multi, &still_running);
+        int msgs = 0;
+        while (CURLMsg* msg = curl_multi_info_read(multi, &msgs)) {
+            if (msg->msg != CURLMSG_DONE) continue;
+            BatchItem* bi = nullptr;
+            curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &bi);
+            long code = 0;
+            curl_easy_getinfo(msg->easy_handle, CURLINFO_RESPONSE_CODE, &code);
+            if (bi) {
+                if (msg->data.result == CURLE_OK && code >= 200 && code < 400) {
+                    ok[bi->idx] = true;
+                } else if (first_err && first_err->empty()) {
+                    *first_err = (msg->data.result != CURLE_OK)
+                                     ? curl_easy_strerror(msg->data.result)
+                                     : ("HTTP status " + std::to_string(code));
+                }
+            }
+        }
+        if (still_running > 0) curl_multi_poll(multi, nullptr, 0, 50, nullptr);
+    } while (still_running > 0);
+
+    for (auto& bi : items) {
+        if (bi.easy) {
+            curl_multi_remove_handle(multi, bi.easy);
+            curl_easy_cleanup(bi.easy);
+        }
+    }
+    curl_multi_cleanup(multi);
+    return ok;
+}
 
 bool DirectEngine::fetch_memory(const std::string& url, std::string& out_body,
                                 std::string* out_etag, std::string* out_last_mod,
@@ -254,6 +325,7 @@ Json DirectEngine::probe(const std::string& url, bool force_live) {
             j["resolved_ips"] = cached->resolved_ips;
             j["rtt_ms"] = cached->rtt_ms;
             try { j["headers"] = Json::parse(cached->headers_json); } catch (...) {}
+            j["probed_at"] = cached->probed_at;
             j["cache_hit"] = true;
             return j;
         }
@@ -410,6 +482,7 @@ Json DirectEngine::probe(const std::string& url, bool force_live) {
     j["resolved_ips"] = rec.resolved_ips;
     j["rtt_ms"] = rec.rtt_ms;
     j["headers"] = hdrs;
+    j["probed_at"] = rec.probed_at;
     j["cache_hit"] = false;
     return j;
 }
@@ -420,7 +493,13 @@ bool DirectEngine::download(const TaskRecord& task,
                             std::atomic<bool>& cancel_flag,
                             const std::function<void(const DirectProgress&)>& on_progress,
                             std::string& err) {
-    Json pinfo = probe(task.source, true);
+    // Reuse fresh cached probe (<60s) to skip redundant round-trip after `info` or Daemon classification
+    Json pinfo = probe(task.source, false);
+    int64_t st0 = pinfo.get("status_code").as_int(0);
+    int64_t pat = pinfo.get("probed_at").as_int(0);
+    if (pinfo.contains("error") || (st0 != 200 && st0 != 206) || (now_unix() - pat) > 60) {
+        pinfo = probe(task.source, true);
+    }
     if (pinfo.contains("error")) {
         err = pinfo.get("error").as_string();
         return false;
@@ -457,6 +536,9 @@ bool DirectEngine::download(const TaskRecord& task,
         uint64_t start = 0;
         uint64_t pos = 0;
         uint64_t end = 0;
+        uint64_t bytes_rx = 0;
+        int64_t started_ms = 0;
+        int64_t last_rx_ms = 0;
         bool done = false;
         bool active = false;
         bool stopped_by_boundary = false;
@@ -487,8 +569,8 @@ bool DirectEngine::download(const TaskRecord& task,
             w->writer = &writer;
             workers.push_back(std::move(w));
         }
-    } else if (accept_ranges && total_size >= 2ULL * 1024 * 1024 && max_conns > 1) {
-        int n = std::min<int>(max_conns, static_cast<int>(total_size / (512 * 1024)));
+    } else if (accept_ranges && total_size >= 512ULL * 1024 && max_conns > 1) {
+        int n = std::min<int>(max_conns, static_cast<int>(total_size / (256 * 1024)));
         n = std::max(1, n);
         uint64_t chunk = total_size / static_cast<uint64_t>(n);
         for (int i = 0; i < n; ++i) {
@@ -515,7 +597,10 @@ bool DirectEngine::download(const TaskRecord& task,
         err = "curl_multi_init failed";
         return false;
     }
-    curl_multi_setopt(multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+    // Use separate TCP congestion windows for multi-range transfers to avoid H2 head-of-line throttling
+    curl_multi_setopt(multi, CURLMOPT_PIPELINING,
+                      (workers.size() > 1) ? CURLPIPE_NOTHING : CURLPIPE_MULTIPLEX);
+    curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, 32L);
 
     auto seg_write_cb = +[](char* ptr, size_t size, size_t nmemb, void* ud) -> size_t {
         auto* w = static_cast<SegWorker*>(ud);
@@ -535,6 +620,8 @@ bool DirectEngine::download(const TaskRecord& task,
             return 0;
         }
         w->pos += to_write;
+        w->bytes_rx += to_write;
+        w->last_rx_ms = now_ms();
         if (w->end != UINT64_MAX && w->pos > w->end && to_write < n) {
             w->stopped_by_boundary = true;
             return 0;
@@ -551,8 +638,7 @@ bool DirectEngine::download(const TaskRecord& task,
         else curl_easy_reset(w->easy);
         if (!w->easy) return false;
 
-        impl_->configure_easy_common(w->easy, download_url);
-        curl_easy_setopt(w->easy, CURLOPT_ACCEPT_ENCODING, nullptr);  // raw byte offsets!
+        impl_->configure_easy_common(w->easy, download_url, false);
         curl_easy_setopt(w->easy, CURLOPT_WRITEFUNCTION, seg_write_cb);
         curl_easy_setopt(w->easy, CURLOPT_WRITEDATA, w);
         curl_easy_setopt(w->easy, CURLOPT_PRIVATE, w);
@@ -561,6 +647,9 @@ bool DirectEngine::download(const TaskRecord& task,
             curl_easy_setopt(w->easy, CURLOPT_RANGE, range.c_str());
         }
         w->stopped_by_boundary = false;
+        w->bytes_rx = 0;
+        w->started_ms = now_ms();
+        w->last_rx_ms = w->started_ms;
         w->active = true;
         curl_multi_add_handle(multi, w->easy);
         return true;
@@ -602,20 +691,26 @@ bool DirectEngine::download(const TaskRecord& task,
                 return attach_worker(idle_w);
             }
         }
-        // Otherwise split the largest active segment in half (IDM work-stealing)
+        // Otherwise split the largest slow/stalled active segment in half (avoids RST thrash on fast links)
+        constexpr uint64_t kMinStealBytes = 512ULL * 1024ULL;
+        int64_t cur_ms = now_ms();
         SegWorker* best = nullptr;
         uint64_t best_rem = 0;
         for (auto& cand : workers) {
             if (cand->active && !cand->done && cand->end != UINT64_MAX && cand->end >= cand->pos) {
                 uint64_t rem = cand->end - cand->pos + 1;
-                if (rem > best_rem) {
+                if (rem < kMinStealBytes) continue;
+                int64_t elapsed_ms = std::max<int64_t>(1, cur_ms - cand->started_ms);
+                int64_t idle_ms = cur_ms - cand->last_rx_ms;
+                double bps = (cand->bytes_rx * 1000.0) / static_cast<double>(elapsed_ms);
+                double eta_sec = (bps > 1.0) ? (static_cast<double>(rem) / bps) : 999.0;
+                if ((eta_sec > 0.5 || idle_ms > 1000) && rem > best_rem) {
                     best_rem = rem;
                     best = cand.get();
                 }
             }
         }
-        constexpr uint64_t kMinStealBytes = 512ULL * 1024ULL;
-        if (best && best_rem >= kMinStealBytes) {
+        if (best) {
             uint64_t mid = best->pos + best_rem / 2;
             uint64_t old_end = best->end;
             best->end = mid;
@@ -632,6 +727,7 @@ bool DirectEngine::download(const TaskRecord& task,
     auto last_report = t_start;
     auto last_ckpt = t_start;
     uint64_t last_dl = calc_downloaded();
+    uint64_t last_ckpt_dl = last_dl;
     double max_speed = 0.0;
     bool failed = false;
     int retries_left = 12;
@@ -717,7 +813,11 @@ bool DirectEngine::download(const TaskRecord& task,
             }
         }
         if (std::chrono::duration<double>(now - last_ckpt).count() >= 2.0) {
-            save_checkpoint();
+            uint64_t cur_dl = calc_downloaded();
+            if (cur_dl != last_ckpt_dl) {
+                save_checkpoint();
+                last_ckpt_dl = cur_dl;
+            }
             last_ckpt = now;
         }
 

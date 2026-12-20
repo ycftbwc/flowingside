@@ -9,6 +9,7 @@
 #include "remote_api.hpp"
 #include "remote_compat.hpp"
 #include "sftp_engine.hpp"
+#include "soulseek_engine.hpp"
 #include "stream_engine.hpp"
 #include "torrent_engine.hpp"
 #include "tracker_manager.hpp"
@@ -45,6 +46,7 @@ private:
     std::unique_ptr<StreamEngine> stream_;
     std::unique_ptr<TorrentEngine> torrent_;
     std::unique_ptr<YtDlpEngine> ytdlp_;
+    std::unique_ptr<SoulseekEngine> soulseek_;
     std::unique_ptr<AutoDownloader> auto_dl_;
     std::unique_ptr<RemoteApi> remote_;
     std::unique_ptr<IpcServer> ipc_;
@@ -84,11 +86,19 @@ private:
     bool remove_single_task(int64_t task_id, bool delete_files);
     void pause_all_and_stop();
     void reap_finished_workers();
-    void tick_scheduler_and_shutdown();
-    bool has_pending_work();
+    bool tick_and_check_pending();
     Json build_tasks_response();
     Json build_status_response();
     Json probe_any(const std::string& source);
 };
+
+// Shared source probe dispatcher used by both Daemon::probe_any and offline CLI `info`
+Json probe_source_unified(const std::string& source,
+                          DirectEngine& direct,
+                          SftpEngine& sftp,
+                          StreamEngine& stream,
+                          TorrentEngine& torrent,
+                          YtDlpEngine& ytdlp,
+                          SoulseekEngine* soulseek);
 
 }  // namespace fs_app

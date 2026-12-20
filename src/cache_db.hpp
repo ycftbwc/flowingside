@@ -7,9 +7,11 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 namespace fs_app {
 
@@ -125,6 +127,18 @@ struct SegmentRecord {
     int64_t updated_at = 0;
 };
 
+struct SlskPeerRecord {
+    std::string username;
+    std::string ip;
+    int port = 0;
+    double reported_bps = 0.0;
+    double observed_bps = 0.0;
+    int success_count = 0;
+    int fail_count = 0;
+    int denied_count = 0;
+    int64_t last_seen = 0;
+};
+
 class CacheDB {
 public:
     explicit CacheDB(const std::filesystem::path& db_path);
@@ -156,6 +170,7 @@ public:
 
     // Peers cache
     void upsert_peer(const PeerRecord& peer);
+    void upsert_peers_batch(const std::vector<PeerRecord>& peers);
     std::vector<PeerRecord> get_peers_for_hash(const std::string& info_hash, size_t limit = 100);
 
     // Trackers & lists
@@ -181,6 +196,16 @@ public:
     void upsert_ytdlp_meta(const std::string& source, const std::string& meta_json);
     std::optional<Json> get_ytdlp_meta(const std::string& source);
 
+    // Soulseek peers, search, and user share caches
+    void upsert_slsk_peer(const SlskPeerRecord& peer);
+    void upsert_slsk_peers_batch(const std::vector<SlskPeerRecord>& peers);
+    void record_slsk_transfer_result(const std::string& username, bool ok, bool denied, double observed_bps);
+    std::optional<SlskPeerRecord> get_slsk_peer(const std::string& username);
+    void upsert_slsk_search_cache(const std::string& query, const std::string& results_json);
+    std::optional<Json> get_slsk_search_cache(const std::string& query);
+    void upsert_slsk_user_shares(const std::string& username, const std::string& files_json);
+    std::optional<Json> get_slsk_user_shares(const std::string& username);
+
     // Segment progress
     void replace_segments(int64_t task_id, const std::vector<SegmentRecord>& segs);
     std::vector<SegmentRecord> get_segments(int64_t task_id);
@@ -198,9 +223,11 @@ public:
 private:
     sqlite3* db_ = nullptr;
     std::mutex mu_;
+    std::unordered_map<const char*, sqlite3_stmt*> stmt_cache_;
 
     void init_schema();
     void exec_sql(const char* sql);
+    sqlite3_stmt* cached_stmt(const char* sql);
 };
 
 // Sort tasks from soonest-to-finish to longest-wait-to-finish (TASK.md requirement)

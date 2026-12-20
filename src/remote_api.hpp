@@ -37,7 +37,8 @@ struct HttpResponse {
 };
 
 // Pure helper (unit-tested directly)
-bool decode_http_chunked(std::string_view raw, std::string& decoded, bool& incomplete);
+bool decode_http_chunked(std::string_view raw, std::string& decoded, bool& incomplete,
+                         size_t* bytes_consumed = nullptr);
 
 class RemoteApi {
 public:

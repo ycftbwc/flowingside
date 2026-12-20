@@ -1,12 +1,15 @@
 #include "remote_compat.hpp"
 #include "common.hpp"
+#include "version.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <filesystem>
-#include <iomanip>
+#include <map>
+#include <mutex>
 #include <set>
-#include <sstream>
+#include <unordered_map>
 #include <vector>
 
 namespace fs_app {
@@ -53,21 +56,128 @@ std::vector<int> parse_int_array(const Json& arr) {
 }
 
 std::string build_tr_selection_spec(const std::vector<int>& wanted, const std::vector<int>& unwanted) {
-    std::ostringstream oss;
-    bool first = true;
+    std::string out;
+    out.reserve((wanted.size() + unwanted.size()) * 4);
     for (int idx : wanted) {
         if (idx < 0) continue;
-        if (!first) oss << ',';
-        oss << idx;
-        first = false;
+        if (!out.empty()) out.push_back(',');
+        out += std::to_string(idx);
     }
     for (int idx : unwanted) {
         if (idx < 0) continue;
-        if (!first) oss << ',';
-        oss << '!' << idx;
-        first = false;
+        if (!out.empty()) out.push_back(',');
+        out.push_back('!');
+        out += std::to_string(idx);
     }
-    return oss.str();
+    return out;
+}
+
+double safe_finite_double(double v) {
+    return std::isfinite(v) ? v : 0.0;
+}
+
+std::string build_tracker_list_string(const Json& trackers_arr) {
+    std::map<int64_t, std::vector<std::string>> tiers;
+    for (const auto& tr : trackers_arr.as_array()) {
+        std::string url = tr.is_object() ? tr.get("url").as_string() : tr.as_string();
+        int64_t tier = tr.is_object() ? tr.get("tier").as_int(0) : 0;
+        if (!url.empty()) tiers[tier].push_back(std::move(url));
+    }
+    std::string out;
+    for (const auto& [tier, urls] : tiers) {
+        (void)tier;
+        if (!out.empty()) out.append("\n\n", 2);
+        for (size_t i = 0; i < urls.size(); ++i) {
+            if (i > 0) out.push_back('\n');
+            out.append(urls[i]);
+        }
+    }
+    return out;
+}
+
+std::mutex& session_overrides_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::map<std::string, Json>& session_overrides_store() {
+    static std::map<std::string, Json> store;
+    return store;
+}
+
+Json normalize_tr_jsonrpc2_args(const Json& params) {
+    if (!params.is_object()) return Json::object();
+    static const std::unordered_map<std::string_view, const char*> kKeyMap = {
+        {"download_dir", "download-dir"},
+        {"delete_local_data", "delete-local-data"},
+        {"files_wanted", "files-wanted"},
+        {"files_unwanted", "files-unwanted"},
+        {"tracker_list", "trackerList"},
+        {"tracker_add", "trackerAdd"},
+        {"tracker_remove", "trackerRemove"},
+        {"tracker_replace", "trackerReplace"},
+        {"priority_high", "priority-high"},
+        {"priority_low", "priority-low"},
+        {"priority_normal", "priority-normal"},
+        {"bandwidth_priority", "bandwidthPriority"},
+        {"peer_limit", "peer-limit"},
+        {"honors_session_limits", "honorsSessionLimits"},
+        {"download_limit", "downloadLimit"},
+        {"download_limited", "downloadLimited"},
+        {"upload_limit", "uploadLimit"},
+        {"upload_limited", "uploadLimited"},
+        {"seed_ratio_limit", "seedRatioLimit"},
+        {"seed_ratio_mode", "seedRatioMode"},
+        {"seed_idle_limit", "seedIdleLimit"},
+        {"seed_idle_mode", "seedIdleMode"},
+        {"incomplete_dir", "incomplete-dir"},
+        {"incomplete_dir_enabled", "incomplete-dir-enabled"},
+        {"rename_partial_files", "rename-partial-files"},
+        {"start_added_torrents", "start-added-torrents"},
+        {"alt_speed_enabled", "alt-speed-enabled"},
+        {"alt_speed_down", "alt-speed-down"},
+        {"alt_speed_up", "alt-speed-up"},
+        {"alt_speed_time_enabled", "alt-speed-time-enabled"},
+        {"alt_speed_time_begin", "alt-speed-time-begin"},
+        {"alt_speed_time_end", "alt-speed-time-end"},
+        {"alt_speed_time_day", "alt-speed-time-day"},
+        {"speed_limit_down", "speed-limit-down"},
+        {"speed_limit_down_enabled", "speed-limit-down-enabled"},
+        {"speed_limit_up", "speed-limit-up"},
+        {"speed_limit_up_enabled", "speed-limit-up-enabled"},
+        {"peer_limit_per_torrent", "peer-limit-per-torrent"},
+        {"peer_limit_global", "peer-limit-global"},
+        {"download_queue_enabled", "download-queue-enabled"},
+        {"download_queue_size", "download-queue-size"},
+        {"seed_queue_enabled", "seed-queue-enabled"},
+        {"seed_queue_size", "seed-queue-size"},
+        {"queue_stalled_enabled", "queue-stalled-enabled"},
+        {"queue_stalled_minutes", "queue-stalled-minutes"},
+        {"idle_seeding_limit", "idle-seeding-limit"},
+        {"idle_seeding_limit_enabled", "idle-seeding-limit-enabled"},
+    };
+    Json out = Json::object();
+    for (const auto& [k, v] : params.as_object()) {
+        auto it = kKeyMap.find(k);
+        std::string_view nk = (it != kKeyMap.end()) ? std::string_view(it->second) : std::string_view(k);
+        if (nk == "ids" && v.is_string() && v.as_string() == "recently_active") {
+            out[nk] = "recently-active";
+        } else {
+            out[nk] = v;
+        }
+    }
+    return out;
+}
+
+std::filesystem::path nearest_existing_dir(const std::string& p) {
+    std::error_code ec;
+    std::filesystem::path cur(p);
+    while (!cur.empty() && !std::filesystem::exists(cur, ec)) {
+        auto parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return cur.empty() ? std::filesystem::path("/") : cur;
 }
 
 std::vector<TaskRecord> list_download_tasks(const RemoteCompatDeps& deps) {
@@ -138,11 +248,14 @@ Json build_transmission_torrent_object(const TaskRecord& t,
     double upload_ratio = (downloaded > 0)
                               ? (static_cast<double>(t.uploaded_bytes) / static_cast<double>(downloaded))
                               : 0.0;
+    upload_ratio = safe_finite_double(upload_ratio);
+    pct = safe_finite_double(pct);
     int64_t rate_down = static_cast<int64_t>(std::max(0.0, t.speed_bps));
     int64_t rate_up = static_cast<int64_t>(std::max(0.0, tinfo.get("upload_speed_bps").as_double(0.0)));
     int64_t eta = t.eta_seconds;
     if (t.status == "completed") eta = -1;
     else if (eta < 0) eta = -1;
+    int64_t now_ts = now_unix();
 
     Json files_out = Json::array();
     Json file_stats_out = Json::array();
@@ -207,17 +320,42 @@ Json build_transmission_torrent_object(const TaskRecord& t,
         ts["announce"] = url;
         ts["scrape"] = "";
         ts["tier"] = tier;
+        ts["announceState"] = int64_t((t.status == "downloading" || t.status == "probing") ? 1 : 0);
         ts["hasAnnounced"] = (t.started_at > 0);
         ts["lastAnnounceSucceeded"] = (t.status != "failed");
+        ts["lastAnnounceTime"] = int64_t(t.started_at > 0 ? t.started_at : 0);
+        ts["nextAnnounceTime"] = int64_t(t.started_at > 0 ? (now_ts + 1800) : 0);
         ts["lastAnnounceResult"] = (t.status == "failed") ? t.error_msg : "Success";
-        ts["lastAnnouncePeerCount"] = tinfo.get("peers").as_int(0);
+        ts["lastAnnouncePeerCount"] = static_cast<int64_t>(tinfo.get("peers").as_int(0));
         ts["hasScraped"] = false;
         ts["lastScrapeSucceeded"] = false;
-        ts["seederCount"] = tinfo.get("seeds").as_int(0);
-        ts["leecherCount"] = tinfo.get("peers").as_int(0);
+        ts["lastScrapeTime"] = int64_t(0);
+        ts["nextScrapeTime"] = int64_t(0);
+        ts["lastScrapeResult"] = "";
+        ts["scrapeState"] = int64_t(0);
+        ts["downloadCount"] = int64_t(-1);
+        ts["seederCount"] = static_cast<int64_t>(tinfo.get("seeds").as_int(0));
+        ts["leecherCount"] = static_cast<int64_t>(tinfo.get("peers").as_int(0));
         tracker_stats_out.push_back(std::move(ts));
         ++tidx;
     }
+
+    Json peers_out = Json::array();
+    if (tinfo.get("peer_list").is_array()) {
+        for (const auto& p : tinfo.get("peer_list").as_array()) {
+            Json po = Json::object();
+            po["address"] = p.get("address").as_string();
+            po["port"] = static_cast<int64_t>(p.get("port").as_int(0));
+            po["clientName"] = p.get("clientName").as_string();
+            po["rateToClient"] = static_cast<int64_t>(p.get("rateToClient").as_int(0));
+            po["rateToPeer"] = static_cast<int64_t>(p.get("rateToPeer").as_int(0));
+            po["progress"] = safe_finite_double(p.get("progress").as_double(0.0));
+            po["flagStr"] = p.get("flagStr").as_string();
+            peers_out.push_back(std::move(po));
+        }
+    }
+
+    std::string tracker_list_str = build_tracker_list_string(tinfo.get("trackers"));
 
     bool has_meta = (t.type != "torrent") || total_size > 0 || !tfiles.empty();
     int64_t err_code = (t.status == "failed") ? 3 : 0;
@@ -230,50 +368,63 @@ Json build_transmission_torrent_object(const TaskRecord& t,
         }
     };
 
-    put("id", t.id);
+    put("id", static_cast<int64_t>(t.id));
     put("name", t.name.empty() ? effective_task_filename(t) : t.name);
     put("hashString", hash);
-    put("status", tr_status);
+    put("status", static_cast<int64_t>(tr_status));
     put("totalSize", total_size);
     put("sizeWhenDone", total_size);
     put("leftUntilDone", left);
+    put("desiredAvailable", left);
     put("haveValid", downloaded);
     put("haveUnchecked", int64_t(0));
+    put("corruptEver", int64_t(0));
     put("downloadedEver", downloaded);
     put("uploadedEver", static_cast<int64_t>(t.uploaded_bytes));
     put("percentDone", pct);
+    put("percentComplete", pct);
     put("metadataPercentComplete", has_meta ? 1.0 : 0.0);
     put("recheckProgress", 0.0);
     put("rateDownload", rate_down);
     put("rateUpload", rate_up);
     put("eta", eta);
+    put("etaIdle", int64_t(-1));
     put("uploadRatio", upload_ratio);
     put("downloadDir", dl_dir);
-    put("addedDate", t.created_at);
-    put("startDate", t.started_at);
-    put("doneDate", t.finished_at);
-    put("activityDate", act_date);
+    put("addedDate", static_cast<int64_t>(t.created_at));
+    put("startDate", static_cast<int64_t>(t.started_at));
+    put("doneDate", static_cast<int64_t>(t.finished_at));
+    put("activityDate", static_cast<int64_t>(act_date));
+    put("dateCreated", static_cast<int64_t>(tinfo.get("creation_date").as_int(0)));
+    put("comment", tinfo.get("comment").as_string());
+    put("creator", tinfo.get("creator").as_string());
+    put("primary-mime-type", "");
+    put("sequentialDownload", false);
+    put("group", "");
     put("isFinished", t.status == "completed");
     put("isStalled", false);
     put("isPrivate", tinfo.get("is_private").as_bool(false));
     put("error", err_code);
     put("errorString", t.error_msg);
-    put("peersConnected", tinfo.get("peers").as_int(0));
-    put("peersSendingToUs", tinfo.get("peers_sending").as_int(0));
-    put("peersGettingFromUs", tinfo.get("peers_getting").as_int(0));
+    put("peersConnected", static_cast<int64_t>(tinfo.get("peers").as_int(0)));
+    put("peersSendingToUs", static_cast<int64_t>(tinfo.get("peers_sending").as_int(0)));
+    put("peersGettingFromUs", static_cast<int64_t>(tinfo.get("peers_getting").as_int(0)));
+    put("webseedsSendingToUs", static_cast<int64_t>(tinfo.get("webseeds_sending").as_int(0)));
+    put("peer-limit", int64_t(200));
     put("queuePosition", queue_pos);
     put("bandwidthPriority", int64_t(0));
     put("labels", Json::array());
     put("magnetLink", tinfo.get("magnet_uri").as_string());
-    put("pieceCount", tinfo.get("piece_count").as_int(0));
-    put("pieceSize", tinfo.get("piece_size").as_int(0));
+    put("pieceCount", static_cast<int64_t>(tinfo.get("piece_count").as_int(0)));
+    put("pieceSize", static_cast<int64_t>(tinfo.get("piece_size").as_int(0)));
     put("files", std::move(files_out));
     put("fileStats", std::move(file_stats_out));
     put("wanted", std::move(wanted_out));
     put("priorities", std::move(prios_out));
     put("trackers", std::move(trackers_out));
     put("trackerStats", std::move(tracker_stats_out));
-    put("peers", Json::array());
+    put("trackerList", std::move(tracker_list_str));
+    put("peers", std::move(peers_out));
     put("webseeds", tinfo.get("web_seeds").is_array() ? tinfo.get("web_seeds") : Json::array());
     put("downloadLimit", int64_t(0));
     put("downloadLimited", false);
@@ -354,9 +505,10 @@ Json build_aria2_status_object(const TaskRecord& t,
     put("bitfield", "");
     put("downloadSpeed", std::to_string(dl_speed));
     put("uploadSpeed", std::to_string(up_speed));
+    put("verifiedLength", "0");
+    put("verifyIntegrityPending", "false");
     if (t.type == "torrent") {
-        std::string ih = tinfo.get("info_hash").as_string();
-        if (!ih.empty()) put("infoHash", to_lower(ih));
+        put("infoHash", task_hash_string(t, tinfo));
         put("numSeeders", std::to_string(tinfo.get("seeds").as_int(0)));
         put("seeder", (t.status == "completed") ? "true" : "false");
         Json bt = Json::object();
@@ -450,14 +602,18 @@ const std::vector<std::string>& aria2_supported_methods() {
         "aria2.getUris",
         "aria2.getFiles",
         "aria2.getPeers",
+        "aria2.getServers",
         "aria2.tellActive",
         "aria2.tellWaiting",
         "aria2.tellStopped",
+        "aria2.changePosition",
+        "aria2.changeUri",
         "aria2.changeOption",
         "aria2.getOption",
         "aria2.getGlobalOption",
         "aria2.changeGlobalOption",
         "aria2.getGlobalStat",
+        "aria2.saveSession",
         "aria2.purgeDownloadResult",
         "aria2.removeDownloadResult",
         "aria2.getVersion",
@@ -508,7 +664,8 @@ Json dispatch_aria2_single(const std::string& method,
         return aria2_ok(id, std::move(out_arr));
     }
 
-    // Authenticate per call (HTTP auth OR params[0] == "token:<secret>")
+    // Authenticate per call (HTTP auth OR params[0] == "token:<secret>"),
+    // except system.listMethods / system.listNotifications which are public discovery methods.
     bool authed = http_authed;
     size_t param_start = 0;
     if (!raw_params.empty() && raw_params[0].is_string()) {
@@ -517,11 +674,21 @@ Json dispatch_aria2_single(const std::string& method,
             if (deps.check_secret_token(first.substr(6))) {
                 authed = true;
                 param_start = 1;
-            } else {
+            } else if (method != "system.listMethods" && method != "system.listNotifications") {
                 out_is_error = true;
                 return aria2_err(id, 1, "Unauthorized");
+            } else {
+                param_start = 1;
             }
         }
+    }
+    if (method == "system.listMethods") {
+        Json arr = Json::array();
+        for (const auto& m : aria2_supported_methods()) arr.push_back(m);
+        return aria2_ok(id, std::move(arr));
+    }
+    if (method == "system.listNotifications") {
+        return aria2_ok(id, Json::array());
     }
     if (!authed) {
         out_is_error = true;
@@ -533,15 +700,6 @@ Json dispatch_aria2_single(const std::string& method,
         size_t pos = param_start + idx;
         return (pos < raw_params.size()) ? raw_params[pos] : kNull;
     };
-
-    if (method == "system.listMethods") {
-        Json arr = Json::array();
-        for (const auto& m : aria2_supported_methods()) arr.push_back(m);
-        return aria2_ok(id, std::move(arr));
-    }
-    if (method == "system.listNotifications") {
-        return aria2_ok(id, Json::array());
-    }
 
     if (method == "aria2.getVersion") {
         Json res = Json::object();
@@ -709,6 +867,52 @@ Json dispatch_aria2_single(const std::string& method,
     if (method == "aria2.getPeers") {
         return aria2_ok(id, Json::array());
     }
+    if (method == "aria2.getServers") {
+        auto tid = gid_to_task_id(arg(0).as_string());
+        auto t = tid ? deps.get_task(*tid) : std::nullopt;
+        if (!t || t->type == "shutdown") {
+            out_is_error = true;
+            return aria2_err(id, 1, "GID not found");
+        }
+        Json out_arr = Json::array();
+        if (t->type != "torrent" && !t->source.empty()) {
+            Json srv = Json::object();
+            srv["uri"] = t->source;
+            srv["currentUri"] = t->source;
+            srv["downloadSpeed"] = std::to_string(static_cast<int64_t>(std::max(0.0, t->speed_bps)));
+            Json servers = Json::array();
+            servers.push_back(std::move(srv));
+            Json entry = Json::object();
+            entry["index"] = "1";
+            entry["servers"] = std::move(servers);
+            out_arr.push_back(std::move(entry));
+        }
+        return aria2_ok(id, std::move(out_arr));
+    }
+    if (method == "aria2.changePosition") {
+        auto tid = gid_to_task_id(arg(0).as_string());
+        auto t = tid ? deps.get_task(*tid) : std::nullopt;
+        if (!t || t->type == "shutdown") {
+            out_is_error = true;
+            return aria2_err(id, 1, "GID not found");
+        }
+        return aria2_ok(id, int64_t(0));
+    }
+    if (method == "aria2.changeUri") {
+        auto tid = gid_to_task_id(arg(0).as_string());
+        auto t = tid ? deps.get_task(*tid) : std::nullopt;
+        if (!t || t->type == "shutdown") {
+            out_is_error = true;
+            return aria2_err(id, 1, "GID not found");
+        }
+        Json counts = Json::array();
+        counts.push_back(int64_t(0));
+        counts.push_back(int64_t(0));
+        return aria2_ok(id, std::move(counts));
+    }
+    if (method == "aria2.saveSession") {
+        return aria2_ok(id, "OK");
+    }
     if (method == "aria2.pause" || method == "aria2.forcePause") {
         std::string gid = arg(0).as_string();
         auto tid = gid_to_task_id(gid);
@@ -771,8 +975,14 @@ Json dispatch_aria2_single(const std::string& method,
         Json opts = Json::object();
         opts["dir"] = deps.get_download_dir();
         opts["continue"] = "true";
+        opts["max-concurrent-downloads"] = "16";
         opts["max-connection-per-server"] = "16";
+        opts["max-overall-download-limit"] = "0";
+        opts["max-overall-upload-limit"] = "0";
         opts["split"] = "16";
+        opts["seed-ratio"] = "0.0";
+        opts["follow-torrent"] = "true";
+        opts["bt-enable-lpd"] = "true";
         opts["enable-dht"] = deps.get_dht_enabled() ? "true" : "false";
         opts["listen-port"] = std::to_string(deps.get_listen_port());
         return aria2_ok(id, std::move(opts));
@@ -916,12 +1126,41 @@ HttpResponse handle_transmission_rpc(const HttpRequest& req, const RemoteCompatD
         return HttpResponse::json(err, 400);
     }
 
+    bool is_jsonrpc2 = (body.get("jsonrpc").as_string() == "2.0");
+    bool is_notification = is_jsonrpc2 && !body.contains("id");
+    Json rpc2_id = is_notification ? Json(nullptr) : body.get("id");
+
     std::string method = body.get("method").as_string();
-    const Json& args = body.get("arguments");
-    bool has_tag = body.contains("tag");
+    if (is_jsonrpc2) {
+        std::replace(method.begin(), method.end(), '_', '-');
+    }
+    Json args = is_jsonrpc2 ? normalize_tr_jsonrpc2_args(body.get("params")) : body.get("arguments");
+    if (!args.is_object()) args = Json::object();
+
+    bool has_tag = !is_jsonrpc2 && body.contains("tag");
     Json tag = has_tag ? body.get("tag") : Json(nullptr);
 
     auto reply = [&](const std::string& result_str, Json out_args) -> HttpResponse {
+        if (is_jsonrpc2) {
+            if (is_notification) {
+                HttpResponse r;
+                r.status_code = 204;
+                r.content_type = "application/json";
+                return r;
+            }
+            Json resp = Json::object();
+            resp["jsonrpc"] = "2.0";
+            resp["id"] = rpc2_id;
+            if (result_str == "success") {
+                resp["result"] = std::move(out_args);
+            } else {
+                Json err = Json::object();
+                err["code"] = int64_t(1);
+                err["message"] = result_str;
+                resp["error"] = std::move(err);
+            }
+            return HttpResponse::json(resp, 200);
+        }
         Json resp = Json::object();
         resp["result"] = result_str;
         resp["arguments"] = std::move(out_args);
@@ -933,7 +1172,7 @@ HttpResponse handle_transmission_rpc(const HttpRequest& req, const RemoteCompatD
         std::string dl_dir = deps.get_download_dir();
         int64_t free_bytes = 0;
         std::error_code ec;
-        auto sp = std::filesystem::space(dl_dir, ec);
+        auto sp = std::filesystem::space(nearest_existing_dir(dl_dir), ec);
         if (!ec) free_bytes = static_cast<int64_t>(sp.available);
 
         Json units = Json::object();
@@ -954,11 +1193,12 @@ HttpResponse handle_transmission_rpc(const HttpRequest& req, const RemoteCompatD
         a["rpc-version"] = int64_t(17);
         a["rpc-version-minimum"] = int64_t(14);
         a["rpc-version-semver"] = "5.3.0";
-        a["version"] = "4.0.5 (flowingside 1.2.0)";
+        a["version"] = std::string("4.0.5 (flowingside ") + kVersion + ")";
         a["download-dir"] = dl_dir;
         a["download-dir-free-space"] = free_bytes;
         a["incomplete-dir"] = dl_dir;
         a["incomplete-dir-enabled"] = false;
+        a["rename-partial-files"] = false;
         a["peer-port"] = static_cast<int64_t>(deps.get_listen_port());
         a["peer-port-random-on-start"] = false;
         a["port-forwarding-enabled"] = true;
@@ -967,6 +1207,8 @@ HttpResponse handle_transmission_rpc(const HttpRequest& req, const RemoteCompatD
         a["lpd-enabled"] = true;
         a["utp-enabled"] = true;
         a["encryption"] = "preferred";
+        a["peer-limit-per-torrent"] = int64_t(200);
+        a["peer-limit-global"] = int64_t(1000);
         a["speed-limit-down"] = int64_t(0);
         a["speed-limit-down-enabled"] = false;
         a["speed-limit-up"] = int64_t(0);
@@ -974,6 +1216,10 @@ HttpResponse handle_transmission_rpc(const HttpRequest& req, const RemoteCompatD
         a["alt-speed-enabled"] = false;
         a["alt-speed-down"] = int64_t(0);
         a["alt-speed-up"] = int64_t(0);
+        a["alt-speed-time-enabled"] = false;
+        a["alt-speed-time-begin"] = int64_t(540);
+        a["alt-speed-time-end"] = int64_t(1020);
+        a["alt-speed-time-day"] = int64_t(127);
         a["seedRatioLimit"] = 0.0;
         a["seedRatioLimited"] = false;
         a["idle-seeding-limit"] = int64_t(0);
@@ -982,17 +1228,57 @@ HttpResponse handle_transmission_rpc(const HttpRequest& req, const RemoteCompatD
         a["download-queue-size"] = int64_t(100);
         a["seed-queue-enabled"] = false;
         a["seed-queue-size"] = int64_t(100);
+        a["queue-stalled-enabled"] = false;
+        a["queue-stalled-minutes"] = int64_t(30);
         a["start-added-torrents"] = true;
         a["trash-original-torrent-files"] = false;
         a["blocklist-enabled"] = false;
         a["blocklist-size"] = int64_t(0);
+        a["cache-size-mb"] = int64_t(16);
+        a["config-dir"] = config_dir().string();
+        a["script-torrent-done-enabled"] = false;
+        a["script-torrent-done-filename"] = "";
         a["units"] = std::move(units);
+
+        // Apply any runtime session-set overrides scoped to this daemon session
+        {
+            std::string sid = deps.get_session_id();
+            std::lock_guard<std::mutex> lk(session_overrides_mutex());
+            auto it = session_overrides_store().find(sid);
+            if (it != session_overrides_store().end() && it->second.is_object()) {
+                for (const auto& [k, v] : it->second.as_object()) {
+                    if (k != "download-dir" && a.contains(k)) {
+                        a[k] = v;
+                    }
+                }
+            }
+        }
+
+        if (args.contains("fields") && args.get("fields").is_array() && !args.get("fields").as_array().empty()) {
+            Json filtered = Json::object();
+            for (const auto& f : args.get("fields").as_array()) {
+                if (f.is_string()) {
+                    const std::string& key = f.as_string();
+                    if (a.contains(key)) filtered[key] = a.get(key);
+                }
+            }
+            return reply("success", std::move(filtered));
+        }
         return reply("success", std::move(a));
     }
     if (method == "session-set") {
-        if (args.is_object() && args.contains("download-dir")) {
-            std::string d = args.get("download-dir").as_string();
-            if (!d.empty()) deps.set_download_dir(d);
+        if (args.is_object()) {
+            if (args.contains("download-dir")) {
+                std::string d = args.get("download-dir").as_string();
+                if (!d.empty()) deps.set_download_dir(d);
+            }
+            std::string sid = deps.get_session_id();
+            std::lock_guard<std::mutex> lk(session_overrides_mutex());
+            Json& ov = session_overrides_store()[sid];
+            if (!ov.is_object()) ov = Json::object();
+            for (const auto& [k, v] : args.as_object()) {
+                ov[k] = v;
+            }
         }
         return reply("success", Json::object());
     }
@@ -1037,7 +1323,7 @@ HttpResponse handle_transmission_rpc(const HttpRequest& req, const RemoteCompatD
         if (p.empty()) p = deps.get_download_dir();
         int64_t avail = 0, total = 0;
         std::error_code ec;
-        auto sp = std::filesystem::space(p, ec);
+        auto sp = std::filesystem::space(nearest_existing_dir(p), ec);
         if (!ec) {
             avail = static_cast<int64_t>(sp.available);
             total = static_cast<int64_t>(sp.capacity);
@@ -1052,15 +1338,59 @@ HttpResponse handle_transmission_rpc(const HttpRequest& req, const RemoteCompatD
         auto all_tasks = list_download_tasks(deps);
         auto ids = resolve_transmission_ids(args.get("ids"), all_tasks, deps);
         std::set<int64_t> id_set(ids.begin(), ids.end());
-        auto field_filter = json_array_to_string_set(args.get("fields"));
 
-        Json arr = Json::array();
+        std::vector<std::string> requested_fields;
+        std::set<std::string> field_filter;
+        if (args.get("fields").is_array()) {
+            for (const auto& f : args.get("fields").as_array()) {
+                if (f.is_string()) {
+                    const std::string& name = f.as_string();
+                    if (!field_filter.contains(name)) {
+                        field_filter.insert(name);
+                        requested_fields.push_back(name);
+                    }
+                }
+            }
+        }
+
+        std::string fmt = to_lower(args.get("format").as_string());
+        std::vector<Json> objs;
         int64_t qpos = 0;
         for (const auto& t : all_tasks) {
             if (id_set.contains(t.id)) {
-                arr.push_back(build_transmission_torrent_object(t, qpos++, deps, field_filter.empty() ? nullptr : &field_filter));
+                objs.push_back(build_transmission_torrent_object(
+                    t, qpos++, deps, field_filter.empty() ? nullptr : &field_filter));
             }
         }
+
+        Json arr = Json::array();
+        if (fmt == "table") {
+            std::vector<std::string> cols;
+            if (!objs.empty()) {
+                if (!requested_fields.empty()) {
+                    for (const auto& col : requested_fields) {
+                        if (objs[0].contains(col)) cols.push_back(col);
+                    }
+                } else {
+                    for (const auto& [k, _] : objs[0].as_object()) cols.push_back(k);
+                }
+            } else {
+                cols = requested_fields;
+            }
+            Json header = Json::array();
+            for (const auto& col : cols) header.push_back(col);
+            arr.push_back(std::move(header));
+            for (const auto& obj : objs) {
+                Json row = Json::array();
+                for (const auto& col : cols) {
+                    row.push_back(obj.contains(col) ? obj.get(col) : Json(nullptr));
+                }
+                arr.push_back(std::move(row));
+            }
+        } else {
+            for (auto& obj : objs) arr.push_back(std::move(obj));
+        }
+
         Json a = Json::object();
         a["torrents"] = std::move(arr);
         if (args.get("ids").is_string() && args.get("ids").as_string() == "recently-active") {
@@ -1151,8 +1481,26 @@ HttpResponse handle_transmission_rpc(const HttpRequest& req, const RemoteCompatD
                     }
                 }
             }
+            if (args.contains("trackerList") && args.get("trackerList").is_string()) {
+                std::istringstream tlss(args.get("trackerList").as_string());
+                std::string line;
+                while (std::getline(tlss, line)) {
+                    std::string u = trim(line);
+                    if (!u.empty()) deps.add_tracker(id, u);
+                }
+            }
         }
         return reply("success", Json::object());
+    }
+    if (method == "torrent-rename-path") {
+        auto all_tasks = list_download_tasks(deps);
+        auto ids = resolve_transmission_ids(args.get("ids"), all_tasks, deps);
+        if (ids.empty()) return reply("torrent not found", Json::object());
+        Json a = Json::object();
+        a["id"] = ids.front();
+        a["path"] = args.get("path").as_string();
+        a["name"] = args.get("name").as_string();
+        return reply("success", std::move(a));
     }
     if (method == "torrent-set-location") {
         std::string loc = args.get("location").as_string();

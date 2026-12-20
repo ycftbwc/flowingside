@@ -4,7 +4,7 @@
 pkgname=flowingside
 pkgver=1.2.0
 pkgrel=1
-pkgdesc="Fast, zero-hassle CLI download manager for links, torrents, SFTP, and video streams"
+pkgdesc="Fast, zero-hassle CLI download manager for links, torrents, Soulseek, SFTP, and video streams"
 arch=('x86_64' 'aarch64')
 url="https://github.com/ycftbwc/flowingside"
 license=('MIT')

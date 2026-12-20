@@ -102,11 +102,24 @@ int Daemon::run() {
     sftp_ = std::make_unique<SftpEngine>(*db_);
     stream_ = std::make_unique<StreamEngine>(*db_, *direct_);
     ytdlp_ = std::make_unique<YtDlpEngine>(*db_);
+    soulseek_ = std::make_unique<SoulseekEngine>(*db_, cfg_);
 
     torrent_ = std::make_unique<TorrentEngine>(*db_, *trackers_, [this](const TorrentStatusUpdate& u) {
+        if (u.status == "downloading" && u.name.empty()) {
+            db_->update_task_progress(u.task_id, u.status, u.total_bytes, u.downloaded_bytes,
+                                      u.uploaded_bytes, u.speed_bps, u.eta_seconds, u.error_msg);
+            last_activity_ms_.store(now_ms());
+            return;
+        }
         auto cur = db_->get_task(u.task_id);
         if (!cur) return;
         std::string name = u.name.empty() ? cur->name : u.name;
+        if (u.status == "downloading" && name == cur->name && cur->status == "downloading") {
+            db_->update_task_progress(u.task_id, u.status, u.total_bytes, u.downloaded_bytes,
+                                      u.uploaded_bytes, u.speed_bps, u.eta_seconds, u.error_msg);
+            last_activity_ms_.store(now_ms());
+            return;
+        }
         TaskRecord upd = *cur;
         upd.name = name;
         upd.status = u.status;
@@ -167,9 +180,9 @@ int Daemon::run() {
 
     while (!stop_requested_.load()) {
         reap_finished_workers();
-        tick_scheduler_and_shutdown();
+        bool pending = tick_and_check_pending();
 
-        if (!has_pending_work() &&
+        if (!pending &&
             !cfg_.remote_is_active() &&
             !cfg_.auto_download_is_active() &&
             auto_dl_->initial_pass_done()) {
@@ -179,7 +192,7 @@ int Daemon::run() {
                 break;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::this_thread::sleep_for(std::chrono::milliseconds(pending ? 200 : 400));
     }
 
     log_info("Daemon shutting down...");
@@ -200,6 +213,7 @@ int Daemon::run() {
         if (wh->thread.joinable()) wh->thread.join();
     }
     if (tracker_thread_.joinable()) tracker_thread_.join();
+    if (soulseek_) soulseek_->shutdown();
     if (torrent_) torrent_->shutdown();
     db_.reset();
     release_pid_lock();
@@ -229,6 +243,9 @@ int64_t Daemon::enqueue_download(const std::string& source,
             break;
         case SourceKind::YtDlp:
             t.type = "ytdlp";
+            break;
+        case SourceKind::Soulseek:
+            t.type = "soulseek";
             break;
         case SourceKind::DirectUrl:
             t.type = "direct";
@@ -397,6 +414,8 @@ void Daemon::launch_task(const TaskRecord& task_in) {
         bool ok = false;
         if (effective_type == "sftp") {
             ok = sftp_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, err);
+        } else if (effective_type == "soulseek") {
+            ok = soulseek_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, err);
         } else if (effective_type == "ytdlp") {
             ok = ytdlp_->download(task, out_dir, wh->pause_flag, wh->cancel_flag, on_prog, err);
         } else if (effective_type == "stream") {
@@ -474,14 +493,16 @@ void Daemon::reap_finished_workers() {
     }
 }
 
-void Daemon::tick_scheduler_and_shutdown() {
+bool Daemon::tick_and_check_pending() {
     int64_t now = now_unix();
     auto tasks = db_->list_tasks();
     bool any_active_downloads = false;
+    bool any_pending = false;
     for (const auto& t : tasks) {
-        if (t.type != "shutdown" &&
-            (t.status == "downloading" || t.status == "queued" || t.status == "probing" || t.status == "scheduled")) {
-            any_active_downloads = true;
+        if (t.status == "queued" || t.status == "probing" ||
+            t.status == "downloading" || t.status == "scheduled") {
+            any_pending = true;
+            if (t.type != "shutdown") any_active_downloads = true;
         }
     }
 
@@ -495,12 +516,10 @@ void Daemon::tick_scheduler_and_shutdown() {
         } else {
             bool trigger = false;
             if (t.scheduled_at == 0) {
-                // On-finish shutdown
                 trigger = !any_active_downloads;
             } else if (now >= t.scheduled_at) {
                 trigger = true;
             } else {
-                // Update countdown ETA
                 t.eta_seconds = std::max<int64_t>(0, t.scheduled_at - now);
                 db_->update_task(t);
             }
@@ -519,15 +538,7 @@ void Daemon::tick_scheduler_and_shutdown() {
             }
         }
     }
-}
-
-bool Daemon::has_pending_work() {
-    for (const auto& t : db_->list_tasks()) {
-        if (t.status == "queued" || t.status == "probing" ||
-            t.status == "downloading" || t.status == "scheduled") {
-            return true;
-        }
-    }
+    if (any_pending) return true;
     std::lock_guard<std::mutex> lk(workers_mu_);
     return !workers_.empty();
 }
@@ -603,8 +614,13 @@ bool Daemon::remove_single_task(int64_t task_id, bool delete_files) {
             std::optional<std::string> loc_opt = cur->location;
             auto base_dir = resolve_base_dir(loc_opt, cur->caller_cwd);
             std::error_code ec;
-            if (cur->type == "ytdlp") {
-                std::filesystem::remove_all(base_dir / (".flowingside_ytdlp_" + std::to_string(task_id)), ec);
+            if (cur->type == "ytdlp" || cur->type == "soulseek") {
+                if (cur->type == "ytdlp") {
+                    std::filesystem::remove_all(base_dir / (".flowingside_ytdlp_" + std::to_string(task_id)), ec);
+                } else {
+                    std::filesystem::remove_all(base_dir / (".flowingside_slsk_" + std::to_string(task_id)), ec);
+                    std::filesystem::remove(base_dir / (".flowingside_slsk_" + std::to_string(task_id) + ".part"), ec);
+                }
                 bool deleted_any = false;
                 try {
                     Json meta = Json::parse(cur->meta_json);
@@ -616,6 +632,7 @@ bool Daemon::remove_single_task(int64_t task_id, bool delete_files) {
                         }
                     }
                     std::string pdir = meta.get("playlist_dir").as_string();
+                    if (pdir.empty()) pdir = meta.get("output_dir").as_string();
                     if (!pdir.empty()) {
                         std::filesystem::path pd = std::filesystem::weakly_canonical(pdir, ec);
                         std::filesystem::path bd = std::filesystem::weakly_canonical(base_dir, ec);
@@ -666,40 +683,49 @@ void Daemon::pause_all_and_stop() {
     stop_requested_.store(true);
 }
 
-Json Daemon::probe_any(const std::string& source) {
+Json probe_source_unified(const std::string& source,
+                          DirectEngine& direct,
+                          SftpEngine& sftp,
+                          StreamEngine& stream,
+                          TorrentEngine& torrent,
+                          YtDlpEngine& ytdlp,
+                          SoulseekEngine* soulseek) {
     SourceKind k = classify_source(source);
-    if (k == SourceKind::YtDlp) {
-        return ytdlp_->probe(source);
+    if (k == SourceKind::Soulseek) {
+        return soulseek ? soulseek->probe(source) : Json(JsonObject{{"error", Json("Soulseek unavailable")}});
     }
+    if (k == SourceKind::YtDlp) return ytdlp.probe(source);
     if (k == SourceKind::TorrentFile || k == SourceKind::TorrentUrl || k == SourceKind::Magnet) {
-        return torrent_->probe_torrent(source);
+        return torrent.probe_torrent(source);
     }
-    if (k == SourceKind::Sftp) {
-        return sftp_->probe(source);
-    }
+    if (k == SourceKind::Sftp) return sftp.probe(source);
     if (k == SourceKind::Stream) {
-        Json sj = stream_->probe(source);
+        Json sj = stream.probe(source);
         if (sj.contains("error") && YtDlpEngine::is_available()) {
-            Json yj = ytdlp_->probe(source);
+            Json yj = ytdlp.probe(source);
             if (!yj.contains("error")) return yj;
         }
         return sj;
     }
-    Json j = direct_->probe(source);
+    Json j = direct.probe(source);
     std::string ct = to_lower(j.get("content_type").as_string());
     if (ct.find("mpegurl") != std::string::npos || ct.find("dash+xml") != std::string::npos) {
-        Json sj = stream_->probe(source);
+        Json sj = stream.probe(source);
         if (sj.contains("error") && YtDlpEngine::is_available()) {
-            Json yj = ytdlp_->probe(source);
+            Json yj = ytdlp.probe(source);
             if (!yj.contains("error")) return yj;
         }
         return sj;
     }
     if (should_try_ytdlp_fallback(source, j) && YtDlpEngine::is_available()) {
-        Json yj = ytdlp_->probe(source);
+        Json yj = ytdlp.probe(source);
         if (!yj.contains("error")) return yj;
     }
     return j;
+}
+
+Json Daemon::probe_any(const std::string& source) {
+    return probe_source_unified(source, *direct_, *sftp_, *stream_, *torrent_, *ytdlp_, soulseek_.get());
 }
 
 Json Daemon::build_tasks_response() {
@@ -760,6 +786,7 @@ Json Daemon::build_status_response() {
         {"available", Json(!ybin.empty())},
         {"binary", Json(ybin)},
     });
+    resp["soulseek"] = soulseek_ ? soulseek_->status_info() : Json::object();
     resp["tracker_last_sync"] = trackers_->last_sync_unix();
     resp["timestamp"] = now_ts;
     return resp;

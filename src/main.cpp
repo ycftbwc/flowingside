@@ -6,9 +6,11 @@
 #include "ipc.hpp"
 #include "json.hpp"
 #include "sftp_engine.hpp"
+#include "soulseek_engine.hpp"
 #include "stream_engine.hpp"
 #include "torrent_engine.hpp"
 #include "tracker_manager.hpp"
+#include "version.hpp"
 #include "ytdlp_engine.hpp"
 
 #include <fcntl.h>
@@ -52,6 +54,7 @@ Usage:
 Time format: 24h, 1w, 30m, 1d12h, 3600 (seconds), or 0/finish (for --shutdown on finish).
 File selection (--files): indices/ranges/globs ("0,2-4,*.mkv"), or exclude with ! / ^ ("!*.nfo,!Sample/*").
 Media sites / playlists / searches (e.g. YouTube, Twitch, ytsearch5:query, rtmp://) automatically use yt-dlp when installed.
+Soulseek P2P: slsk:<query>, slskalbum:<query>, slsk://<user>[/<path>] (configure [soulseek] in config.toml).
 )";
 }
 
@@ -193,7 +196,21 @@ void print_info_items(const Json& items_arr) {
                     int64_t idx = f.get("index").as_int(0);
                     uint64_t sz = static_cast<uint64_t>(std::max<int64_t>(0, f.get("size").as_int(0)));
                     std::cout << "    [" << idx << "] " << std::setw(10) << std::right << format_bytes(sz)
-                              << "  " << std::left << f.get("path").as_string() << "\n";
+                              << "  " << std::left << f.get("path").as_string();
+                    if (kind == "soulseek") {
+                        std::string q = f.get("quality").as_string();
+                        int64_t srcs = f.get("sources").as_int(0);
+                        std::string peer = f.get("peer").as_string();
+                        bool sfree = f.get("slots_free").as_bool(false);
+                        int64_t qlen = f.get("queue_len").as_int(0);
+                        if (!q.empty()) std::cout << "  [" << q << "]";
+                        if (srcs > 0) std::cout << "  (" << srcs << " src" << (srcs == 1 ? "" : "s") << ")";
+                        if (!peer.empty()) {
+                            std::cout << "  peer=" << peer
+                                      << (sfree ? " free" : (" q=" + std::to_string(qlen)));
+                        }
+                    }
+                    std::cout << "\n";
                 }
             } else if ((k == "variants" || k == "tracks") && v.is_array()) {
                 std::cout << "  " << k << " (" << v.as_array().size() << "):\n";
@@ -237,6 +254,7 @@ void print_info_items(const Json& items_arr) {
 
 Json offline_probe_info(const std::vector<std::string>& sources) {
     ensure_app_dirs();
+    Config cfg = Config::load();
     CacheDB db(cache_dir() / "cache.db");
     TrackerManager tm(db);
     DirectEngine direct(db);
@@ -244,60 +262,23 @@ Json offline_probe_info(const std::vector<std::string>& sources) {
     StreamEngine stream(db, direct);
     TorrentEngine torrent(db, tm, nullptr);
     YtDlpEngine ytdlp(db);
+    std::unique_ptr<SoulseekEngine> soulseek;
 
     bool need_lt_session = false;
+    bool need_slsk = false;
     for (const auto& s : sources) {
-        if (classify_source(s) == SourceKind::Magnet) {
-            need_lt_session = true;
-            break;
-        }
+        SourceKind sk = classify_source(s);
+        if (sk == SourceKind::Magnet) need_lt_session = true;
+        if (sk == SourceKind::Soulseek) need_slsk = true;
     }
     if (need_lt_session) torrent.start(cache_dir());
+    if (need_slsk) soulseek = std::make_unique<SoulseekEngine>(db, cfg);
 
     Json items = Json::array();
     for (const auto& s : sources) {
-        SourceKind k = classify_source(s);
-        if (k == SourceKind::YtDlp) {
-            items.push_back(ytdlp.probe(s));
-        } else if (k == SourceKind::TorrentFile || k == SourceKind::TorrentUrl || k == SourceKind::Magnet) {
-            items.push_back(torrent.probe_torrent(s));
-        } else if (k == SourceKind::Sftp) {
-            items.push_back(sftp.probe(s));
-        } else if (k == SourceKind::Stream) {
-            Json sj = stream.probe(s);
-            if (sj.contains("error") && YtDlpEngine::is_available()) {
-                Json yj = ytdlp.probe(s);
-                if (!yj.contains("error")) {
-                    items.push_back(std::move(yj));
-                    continue;
-                }
-            }
-            items.push_back(std::move(sj));
-        } else {
-            Json j = direct.probe(s);
-            std::string ct = to_lower(j.get("content_type").as_string());
-            if (ct.find("mpegurl") != std::string::npos || ct.find("dash+xml") != std::string::npos) {
-                Json sj = stream.probe(s);
-                if (sj.contains("error") && YtDlpEngine::is_available()) {
-                    Json yj = ytdlp.probe(s);
-                    if (!yj.contains("error")) {
-                        items.push_back(std::move(yj));
-                        continue;
-                    }
-                }
-                items.push_back(std::move(sj));
-            } else if (should_try_ytdlp_fallback(s, j) && YtDlpEngine::is_available()) {
-                Json yj = ytdlp.probe(s);
-                if (!yj.contains("error")) {
-                    items.push_back(std::move(yj));
-                } else {
-                    items.push_back(std::move(j));
-                }
-            } else {
-                items.push_back(std::move(j));
-            }
-        }
+        items.push_back(probe_source_unified(s, direct, sftp, stream, torrent, ytdlp, soulseek.get()));
     }
+    if (soulseek) soulseek->shutdown();
     if (need_lt_session) torrent.shutdown();
     return items;
 }
@@ -318,6 +299,10 @@ int main(int argc, char** argv) {
     std::string cmd = argv[1];
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         print_usage();
+        return 0;
+    }
+    if (cmd == "-v" || cmd == "-V" || cmd == "--version") {
+        std::cout << "flowingside " << kVersion << "\n";
         return 0;
     }
 
@@ -361,6 +346,12 @@ int main(int argc, char** argv) {
         if (!IpcClient::request(sock, req, resp, err)) {
             std::cerr << "Error stopping daemon: " << err << "\n";
             return 1;
+        }
+        auto pid_path = runtime_dir() / "daemon.pid";
+        std::error_code ec;
+        for (int i = 0; i < 200; ++i) {
+            if (!IpcClient::is_daemon_reachable(sock) && !std::filesystem::exists(pid_path, ec)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
         std::cout << (json_out ? resp.dump(2) : "Paused all tasks and stopped flowingside.\n");
         return 0;
@@ -546,6 +537,10 @@ int main(int argc, char** argv) {
             resp["ytdlp"] = Json(JsonObject{
                 {"available", Json(!ybin.empty())},
                 {"binary", Json(ybin)},
+            });
+            resp["soulseek"] = Json(JsonObject{
+                {"configured", Json(cfg.soulseek_is_configured())},
+                {"server", Json(cfg.soulseek.server)},
             });
         }
         std::cout << resp.dump(2) << "\n";

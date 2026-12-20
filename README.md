@@ -1,6 +1,6 @@
 # flowingside
 
-**A fast, no-fuss command-line download manager for web links, torrents, magnets, SFTP, and video streams.**
+**A fast, no-fuss command-line download manager for web links, torrents, magnets, SFTP, Soulseek, and video streams.**
 
 Paste a link or `.torrent`, press Enter, and get your terminal back right away — `flowingside` runs in the background and exits cleanly as soon as your downloads finish.
 
@@ -8,8 +8,8 @@ Paste a link or `.torrent`, press Enter, and get your terminal back right away �
 
 - **Clean folders:** Single files (links, single-file torrents, streams) save directly into your folder without creating an extra wrapper directory. Multi-file torrents automatically group their files inside their own folder.
 - **Pick or skip files:** Preview what's inside any torrent first, then download only what you want or exclude junk like samples and `.nfo` files.
-- **Fast by default:** Multi-connection downloads with resume support, automatic BitTorrent tracker updates, and smart defaults with zero tuning required.
-- **All-in-one:** Handles `http://`, `https://`, `ftp://`, `ftps://`, `sftp://`, `magnet:`, `.torrent` files/URLs, and `.m3u8` / `.mpd` video streams — and automatically hands off media sites (YouTube, Twitch, Vimeo, SoundCloud, etc.), embedded videos, playlists, and search queries to `yt-dlp` when installed.
+- **Fast by default:** Multi-connection downloads with resume support, multi-stream write coalescing, HTTP/2 & HTTP/3 connection reuse, hardware AES-NI stream decryption, automatic BitTorrent tracker updates, and zero tuning required.
+- **All-in-one:** Handles `http://`, `https://`, `ftp://`, `ftps://`, `sftp://`, `magnet:`, `.torrent` files/URLs, Soulseek (`slsk:`), and `.m3u8` / `.mpd` video streams — and automatically hands off media sites (YouTube, Twitch, Vimeo, SoundCloud, etc.), embedded videos, playlists, and search queries to `yt-dlp` when installed.
 - **Automation built in:** Schedule downloads for later, shut down your PC when everything finishes, watch a folder for `.torrent` files, or follow RSS feeds.
 
 ---
@@ -108,10 +108,17 @@ flowingside add https://example.com/video/playlist.m3u8 --filename clip.mp4
 # Download videos, playlists, or searches automatically via yt-dlp (if installed)
 flowingside add https://www.youtube.com/watch?v=... --filename talk.mp4
 flowingside add "ytsearch3:linux kernel talk" --files "0"
+
+# Search, browse, and download from Soulseek (uses best/fastest sources with automatic failover)
+flowingside info "slsk:artist song flac"
+flowingside add "slsk:artist song flac"
+flowingside add "slskalbum:artist album flac" --files '!*.nfo,!*.jpg'
+flowingside info "slsk://username"
+flowingside add "slsk://username/Music/Album/01.flac"
 ```
 
-- **Single file** (`https://.../archive.tar.gz`, single-file torrent, `.m3u8`/`.mpd`, SFTP, single video, or a playlist narrowed to 1 item with `--files`): saves straight to `<folder>/<filename>`.
-- **Multi-file torrent / multi-item playlist**: creates `<folder>/<name>/` and keeps its files together inside.
+- **Single file** (`https://.../archive.tar.gz`, single-file torrent, single Soulseek track, `.m3u8`/`.mpd`, SFTP, single video, or a playlist narrowed to 1 item with `--files`): saves straight to `<folder>/<filename>`.
+- **Multi-file torrent / Soulseek album / multi-item playlist**: creates `<folder>/<name>/` and keeps its files together inside.
 
 ### Preview what's inside before downloading
 
@@ -203,7 +210,17 @@ poll_interval_seconds = 300
 # url = "https://example.org/feed.xml"
 # output = "/home/user/Downloads"
 # filter = "1080p"
+
+# [soulseek]
+# username = "your_slsk_username"
+# password = "your_slsk_password"
+# server = "server.slsknet.org:2242"   # default public Soulseek server (or point to a Soulfind server)
+# listen_port = 0                      # 0 picks an open port automatically
 ```
+
+### Soulseek multi-source downloads
+
+Soulseek doesn't use BitTorrent tracker lists — it uses the central directory server (`server.slsknet.org:2242`) plus a peer-to-peer distributed search network. First login automatically registers a new username if it isn't taken (use a real, persistent account in `[soulseek]`, or set `FLOWINGSIDE_SLSK_USER` / `FLOWINGSIDE_SLSK_PASS`). `flowingside` automatically groups matching files across responding peers, ranks peers by free upload slots, queue length, upload speed, and locally cached transfer history, races direct + indirect (`PierceFireWall`) connections, downloads album tracks in parallel across peers, and fails over automatically with byte-offset resume if a peer denies, drops, or stalls.
 
 ### Control from Android & remote apps
 
@@ -212,9 +229,10 @@ When `[remote]` is enabled, `flowingside` serves three compatible endpoints on t
 - **Tremotesf / Transdrone / Transdroid (Transmission RPC):**
   - URL: `http://<host>:9191/transmission/rpc`
   - Auth: HTTP Basic (`username` + `password`, or any username + `token`)
+  - Supports HTTP/1.1 persistent connections (`keep-alive`), Transmission 4.x `table` format, and JSON-RPC 2.0
 - **Aria2App / AriaNg (aria2 JSON-RPC 2.0):**
   - URL: `http://<host>:9191/jsonrpc`
-  - RPC secret: `token` (falls back to `password` if `token` is empty); CORS preflight and batch calls are supported
+  - RPC secret: `token` (falls back to `password` if `token` is empty); CORS preflight, batch calls, and keep-alive supported
 - **Native REST API:** `http://<host>:9191/api/v1/...` (`Authorization: Bearer <token>` or Basic auth)
 
 ---
@@ -225,9 +243,11 @@ When `[remote]` is enabled, `flowingside` serves three compatible endpoints on t
 System dependencies: C++23 compiler (`g++` or `clang++`), `pkg-config`/`pkgconf`, `libtorrent-rasterbar` (2.x), `boost`, `libcurl`, `libssh2`, `sqlite3`, `pugixml`, `openssl`, `zlib`, `zstd`, `ffmpeg` (optional runtime), `yt-dlp` (optional runtime), and `liburing` (optional on Linux).
 
 ```bash
-python3 build.py --release       # Optimized binary -> build/flowingside
-python3 build.py --native        # CPU-tuned binary (-O3 -march=native)
+python3 build.py --release       # Optimized portable binary (-O3 -DNDEBUG --gc-sections)
+python3 build.py --native        # CPU-tuned binary (-O3 -march=native -DNDEBUG --gc-sections)
+python3 build.py --release --lto # Optional LTO build (-flto=2 on GCC / -flto=thin on Clang)
 python3 build.py --test          # Build & run C++ unit tests
+python3 build.py --bench         # Build & run C++ micro-benchmarks
 python3 tests/test_e2e.py        # Run end-to-end tests
 ```
 

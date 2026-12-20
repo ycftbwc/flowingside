@@ -26,7 +26,7 @@ bool fill_sockaddr(const std::filesystem::path& p, sockaddr_un& addr) {
 bool send_all(int fd, const std::string& data) {
     size_t off = 0;
     while (off < data.size()) {
-        ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+        ssize_t n = safe_send(fd, data.data() + off, data.size() - off);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -95,8 +95,7 @@ void IpcServer::accept_loop() {
 
         int cfd = ::accept(listen_fd_, nullptr, nullptr);
         if (cfd < 0) continue;
-        int dflags = ::fcntl(cfd, F_GETFD, 0);
-        if (dflags >= 0) ::fcntl(cfd, F_SETFD, dflags | FD_CLOEXEC);
+        set_cloexec(cfd);
 
         std::string req_line;
         char buf[4096];

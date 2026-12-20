@@ -46,10 +46,11 @@ Depends: libtorrent-rasterbar2.0t64, libcurl4t64, libssh2-1t64, libsqlite3-0, li
 Recommends: ffmpeg
 Suggests: yt-dlp
 Homepage: https://github.com/ycftbwc/flowingside
-Description: Fast CLI download manager for links, torrents, SFTP, and streams
+Description: Fast CLI download manager for links, torrents, Soulseek, SFTP, and streams
  flowingside downloads HTTP/HTTPS/FTP/SFTP files, BitTorrent (v1/v2/hybrid)
- torrents and magnets, and HLS/DASH streams in a detached background daemon
- with SQLite caching and selective file filtering.
+ torrents and magnets, Soulseek P2P files/albums, and HLS/DASH streams in a
+ detached background daemon with SQLite caching, selective file filtering,
+ yt-dlp fallback, and Transmission/aria2 remote RPC compatibility.
 EOF
 
         dpkg-deb --root-owner-group --build "$stage" "$out_deb"
@@ -86,7 +87,7 @@ AutoReqProv: no
 Name:           flowingside
 Version:        ${version}
 Release:        1
-Summary:        Fast, zero-hassle CLI download manager for links, torrents, SFTP, and streams
+Summary:        Fast, zero-hassle CLI download manager for links, torrents, Soulseek, SFTP, and streams
 License:        MIT
 URL:            https://github.com/ycftbwc/flowingside
 Requires:       ${reqs}
@@ -95,8 +96,9 @@ Suggests:       yt-dlp
 
 %description
 flowingside downloads HTTP/HTTPS/FTP/SFTP files, BitTorrent (v1/v2/hybrid)
-torrents and magnets, and HLS/DASH streams in a detached background daemon
-with SQLite caching and selective file filtering.
+torrents and magnets, Soulseek P2P files/albums, and HLS/DASH streams in a
+detached background daemon with SQLite caching, selective file filtering,
+yt-dlp fallback, and Transmission/aria2 remote RPC compatibility.
 
 %install
 mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/licenses/flowingside
@@ -132,7 +134,7 @@ EOF
 pkgname=flowingside
 pkgver=${version}
 pkgrel=1
-pkgdesc="Fast, zero-hassle CLI download manager for links, torrents, SFTP, and video streams"
+pkgdesc="Fast, zero-hassle CLI download manager for links, torrents, Soulseek, SFTP, and video streams"
 arch=('x86_64')
 url="https://github.com/ycftbwc/flowingside"
 license=('MIT')
@@ -201,7 +203,7 @@ $entry"
   "name": "flowingside",
   "origin": "net-p2p/flowingside",
   "version": "${version}",
-  "comment": "Fast, zero-hassle CLI download manager for links, torrents, SFTP, and streams",
+  "comment": "Fast, zero-hassle CLI download manager for links, torrents, Soulseek, SFTP, and streams",
   "maintainer": "azerty-xmpp@users.noreply.github.com",
   "www": "https://github.com/ycftbwc/flowingside",
   "abi": "${abi}",
@@ -209,7 +211,7 @@ $entry"
   "licenselogic": "single",
   "licenses": ["MIT"],
   "flatsize": ${flatsize},
-  "desc": "flowingside downloads HTTP/HTTPS/FTP/SFTP files, BitTorrent (v1/v2/hybrid) torrents and magnets, and HLS/DASH streams in a detached background daemon with SQLite caching and selective file filtering.",
+  "desc": "flowingside downloads HTTP/HTTPS/FTP/SFTP files, BitTorrent (v1/v2/hybrid) torrents and magnets, Soulseek P2P files/albums, and HLS/DASH streams in a detached background daemon with SQLite caching, selective file filtering, yt-dlp fallback, and Transmission/aria2 remote RPC compatibility.",
   "deps": {
 ${deps_json}
   }

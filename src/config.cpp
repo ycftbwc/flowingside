@@ -72,6 +72,10 @@ bool Config::auto_download_is_active() const {
            (!auto_download.watch_dirs.empty() || !auto_download.rss_feeds.empty());
 }
 
+bool Config::soulseek_is_configured() const {
+    return !soulseek.username.empty() && !soulseek.password.empty();
+}
+
 std::filesystem::path Config::remote_download_dir() const {
     if (!remote.download_dir.empty()) {
         return std::filesystem::path(remote.download_dir);
@@ -99,7 +103,7 @@ Config Config::load_default_or_file(const std::filesystem::path& path) {
         return cfg;
     }
 
-    enum class Section { None, Shutdown, Remote, AutoDownload, WatchDir, RssFeed };
+    enum class Section { None, Shutdown, Remote, AutoDownload, WatchDir, RssFeed, Soulseek };
     Section sec = Section::None;
     std::string line;
     while (std::getline(in, line)) {
@@ -124,6 +128,7 @@ Config Config::load_default_or_file(const std::filesystem::path& path) {
             if (name == "shutdown") sec = Section::Shutdown;
             else if (name == "remote") sec = Section::Remote;
             else if (name == "auto_download") sec = Section::AutoDownload;
+            else if (name == "soulseek") sec = Section::Soulseek;
             else sec = Section::None;
             continue;
         }
@@ -167,6 +172,12 @@ Config Config::load_default_or_file(const std::filesystem::path& path) {
                     else if (key == "filter") r.filter = unquote_toml(val);
                 }
                 break;
+            case Section::Soulseek:
+                if (key == "username") cfg.soulseek.username = unquote_toml(val);
+                else if (key == "password") cfg.soulseek.password = unquote_toml(val);
+                else if (key == "server") cfg.soulseek.server = unquote_toml(val);
+                else if (key == "listen_port") cfg.soulseek.listen_port = std::max(0, parse_toml_int(val, 0));
+                break;
             case Section::None:
                 break;
         }
@@ -175,7 +186,14 @@ Config Config::load_default_or_file(const std::filesystem::path& path) {
 }
 
 Config Config::load() {
-    return load_default_or_file(config_dir() / "config.toml");
+    Config cfg = load_default_or_file(config_dir() / "config.toml");
+    if (const char* u = std::getenv("FLOWINGSIDE_SLSK_USER"); u && *u) cfg.soulseek.username = u;
+    if (const char* p = std::getenv("FLOWINGSIDE_SLSK_PASS"); p && *p) cfg.soulseek.password = p;
+    if (const char* s = std::getenv("FLOWINGSIDE_SLSK_SERVER"); s && *s) cfg.soulseek.server = s;
+    if (const char* lp = std::getenv("FLOWINGSIDE_SLSK_PORT"); lp && *lp) {
+        cfg.soulseek.listen_port = std::max(0, parse_toml_int(lp, cfg.soulseek.listen_port));
+    }
+    return cfg;
 }
 
 std::string Config::sample_toml() {
@@ -212,6 +230,12 @@ poll_interval_seconds = 300
 # url = "https://example.org/feed.xml"
 # output = "/home/user/Downloads/rss"
 # filter = "1080p"
+
+# [soulseek]
+# username = ""
+# password = ""
+# server = "server.slsknet.org:2242"
+# listen_port = 0
 )";
 }
 

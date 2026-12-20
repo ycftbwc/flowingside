@@ -134,6 +134,55 @@ def detect_toolchain_flags() -> tuple[str, list[str], list[str], list[str]]:
     return cxx, dedup_preserve(common_cflags), dedup_preserve(lt_cflags), ldflags
 
 
+def probe_link_flag(cxx: str, flag: str) -> bool:
+    code = "int main() { return 0; }\n"
+    res = subprocess.run(
+        [cxx, "-x", "c++", "-", flag, "-o", os.devnull],
+        input=code,
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0
+
+
+def probe_compile_flag(cxx: str, flag: str) -> bool:
+    code = "int f() { return 0; }\n"
+    res = subprocess.run(
+        [cxx, "-x", "c++", "-c", "-", flag, "-o", os.devnull],
+        input=code,
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0
+
+
+def detect_cxx_is_clang(cxx: str) -> bool:
+    res = subprocess.run([cxx, "--version"], capture_output=True, text=True)
+    return "clang" in (res.stdout + res.stderr).lower()
+
+
+def detect_opt_flags(cxx: str, native: bool, release: bool, lto: bool) -> tuple[list[str], list[str]]:
+    if native:
+        opt = ["-O3", "-march=native", "-DNDEBUG"]
+    elif release:
+        opt = ["-O3", "-DNDEBUG"]
+    else:
+        opt = ["-O2"]
+    link_extra: list[str] = []
+    if native or release:
+        if probe_compile_flag(cxx, "-ffunction-sections") and probe_compile_flag(cxx, "-fdata-sections"):
+            opt.extend(["-ffunction-sections", "-fdata-sections"])
+        for lf in ("-Wl,--gc-sections", "-Wl,-O1", "-Wl,--as-needed"):
+            if probe_link_flag(cxx, lf):
+                link_extra.append(lf)
+        if lto:
+            lto_flag = "-flto=thin" if detect_cxx_is_clang(cxx) else "-flto=2"
+            if probe_compile_flag(cxx, lto_flag) and probe_link_flag(cxx, lto_flag):
+                opt.append(lto_flag)
+                link_extra.append(lto_flag)
+    return opt, link_extra
+
+
 def needs_rebuild(src: Path, obj: Path, dep: Path) -> bool:
     if not obj.exists():
         return True
@@ -175,9 +224,11 @@ def compile_unit(cxx: str, src: Path, obj: Path, dep: Path, opt_flags: list[str]
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--release", action="store_true", help="Build portable optimized binary (-O3)")
-    ap.add_argument("--native", action="store_true", help="Build CPU-native optimized binary (-O3 -march=native)")
+    ap.add_argument("--release", action="store_true", help="Build portable optimized binary (-O3 -DNDEBUG)")
+    ap.add_argument("--native", action="store_true", help="Build CPU-native optimized binary (-O3 -march=native -DNDEBUG)")
+    ap.add_argument("--lto", action="store_true", help="Enable LTO (-flto=2 on GCC / -flto=thin on Clang)")
     ap.add_argument("--test", action="store_true", help="Build and run C++ unit tests")
+    ap.add_argument("--bench", action="store_true", help="Build and run C++ micro-benchmark suite")
     ap.add_argument("--clean", action="store_true", help="Clean build directory first")
     ap.add_argument("-j", "--jobs", type=int, default=3, help="Parallel compile jobs (excluding torrent_engine)")
     args = ap.parse_args()
@@ -186,14 +237,9 @@ def main() -> int:
         shutil.rmtree(BUILD_DIR)
 
     OBJ_DIR.mkdir(parents=True, exist_ok=True)
-    if args.native:
-        opt_flags = ["-O3", "-march=native"]
-    elif args.release:
-        opt_flags = ["-O3"]
-    else:
-        opt_flags = ["-O2"]
-
     cxx, common_cflags, lt_cflags, ldflags = detect_toolchain_flags()
+    opt_flags, link_extra = detect_opt_flags(cxx, args.native, args.release, args.lto)
+    ldflags = dedup_preserve(ldflags + link_extra)
 
     srcs = sorted(SRC_DIR.glob("*.cpp"))
     if not srcs:
@@ -237,7 +283,7 @@ def main() -> int:
     need_link = not bin_path.exists() or any(o.stat().st_mtime > bin_path.stat().st_mtime for o in objs)
     if need_link:
         print("Linking build/flowingside...", flush=True)
-        cmd = [cxx, "-std=c++23", "-pthread"] + [str(o) for o in objs] + ["-o", str(bin_path)] + ldflags
+        cmd = [cxx, "-std=c++23", "-pthread"] + link_extra + [str(o) for o in objs] + ["-o", str(bin_path)] + [f for f in ldflags if f not in link_extra]
         subprocess.run(cmd, check=True)
 
     if args.test:
@@ -245,16 +291,32 @@ def main() -> int:
         test_obj = OBJ_DIR / "test_unit.o"
         test_dep = OBJ_DIR / "test_unit.d"
         if needs_rebuild(test_src, test_obj, test_dep):
-            compile_unit(cxx, test_src, test_obj, test_dep, opt_flags, common_cflags)
+            compile_unit(cxx, test_src, test_obj, test_dep, opt_flags + ["-UNDEBUG"], common_cflags)
         lib_objs = [o for o in objs if o.name != "main.o"] + [test_obj]
         test_bin = BUILD_DIR / "test_unit"
         need_tlink = not test_bin.exists() or any(o.stat().st_mtime > test_bin.stat().st_mtime for o in lib_objs)
         if need_tlink:
             print("Linking build/test_unit...", flush=True)
-            cmd = [cxx, "-std=c++23", "-pthread"] + [str(o) for o in lib_objs] + ["-o", str(test_bin)] + ldflags
+            cmd = [cxx, "-std=c++23", "-pthread"] + link_extra + [str(o) for o in lib_objs] + ["-o", str(test_bin)] + [f for f in ldflags if f not in link_extra]
             subprocess.run(cmd, check=True)
         print("Running build/test_unit...", flush=True)
         subprocess.run([str(test_bin)], check=True)
+
+    if args.bench:
+        bench_src = TEST_DIR / "bench.cpp"
+        bench_obj = OBJ_DIR / "bench.o"
+        bench_dep = OBJ_DIR / "bench.d"
+        if needs_rebuild(bench_src, bench_obj, bench_dep):
+            compile_unit(cxx, bench_src, bench_obj, bench_dep, opt_flags, common_cflags)
+        lib_objs = [o for o in objs if o.name != "main.o"] + [bench_obj]
+        bench_bin = BUILD_DIR / "bench"
+        need_blink = not bench_bin.exists() or any(o.stat().st_mtime > bench_bin.stat().st_mtime for o in lib_objs)
+        if need_blink:
+            print("Linking build/bench...", flush=True)
+            cmd = [cxx, "-std=c++23", "-pthread"] + link_extra + [str(o) for o in lib_objs] + ["-o", str(bench_bin)] + [f for f in ldflags if f not in link_extra]
+            subprocess.run(cmd, check=True)
+        print("Running build/bench...", flush=True)
+        subprocess.run([str(bench_bin)], check=True)
 
     print(f"Done in {time.monotonic() - t_start:.2f}s -> {bin_path}")
     return 0

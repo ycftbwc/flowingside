@@ -1,5 +1,6 @@
 #include "tracker_manager.hpp"
 #include "common.hpp"
+#include "version.hpp"
 
 #include <curl/curl.h>
 
@@ -42,13 +43,10 @@ size_t write_str_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
     auto* item = static_cast<FetchItem*>(userdata);
     size_t n = size * nitems;
-    std::string line(buffer, n);
-    size_t colon = line.find(':');
-    if (colon != std::string::npos) {
-        std::string k = to_lower(trim(line.substr(0, colon)));
-        std::string v = trim(line.substr(colon + 1));
-        if (k == "etag") item->etag = v;
-        else if (k == "last-modified") item->last_modified = v;
+    std::string k, v;
+    if (parse_http_header_line(std::string_view(buffer, n), k, v)) {
+        if (k == "etag") item->etag = std::move(v);
+        else if (k == "last-modified") item->last_modified = std::move(v);
     }
     return n;
 }
@@ -105,7 +103,7 @@ int TrackerManager::sync_lists(bool force) {
         curl_easy_setopt(it.easy, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(it.easy, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
         curl_easy_setopt(it.easy, CURLOPT_TIMEOUT_MS, 15000L);
-        curl_easy_setopt(it.easy, CURLOPT_USERAGENT, "flowingside/1.0");
+        curl_easy_setopt(it.easy, CURLOPT_USERAGENT, kUserAgent);
         curl_easy_setopt(it.easy, CURLOPT_WRITEFUNCTION, write_str_cb);
         curl_easy_setopt(it.easy, CURLOPT_WRITEDATA, &it.body);
         curl_easy_setopt(it.easy, CURLOPT_HEADERFUNCTION, header_cb);

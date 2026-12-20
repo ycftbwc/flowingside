@@ -67,16 +67,6 @@ int64_t parse_eta_field(std::string_view s) {
     }
 }
 
-void set_cloexec(int fd) {
-    int flags = ::fcntl(fd, F_GETFD, 0);
-    if (flags >= 0) ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-}
-
-void set_nonblock(int fd) {
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
 void terminate_process_group(pid_t pid) {
     if (pid <= 0) return;
     ::kill(-pid, SIGTERM);

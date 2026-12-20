@@ -4,6 +4,12 @@
 #include <curl/curl.h>
 #define OPENSSL_SUPPRESS_DEPRECATED
 #include <openssl/aes.h>
+#include <openssl/evp.h>
+#include <openssl/opensslv.h>
+#if !defined(OPENSSL_NO_ENGINE) && !defined(LIBRESSL_VERSION_NUMBER)
+#include <openssl/engine.h>
+#include <openssl/obj_mac.h>
+#endif
 #include <pugixml.hpp>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -14,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -157,8 +164,56 @@ bool hex_to_bytes16(const std::string& hex_in, uint8_t out[16]) {
     return true;
 }
 
-bool aes128_cbc_decrypt(const std::string& cipher, const uint8_t key[16], const uint8_t iv[16], std::string& plain) {
+bool aes128_cbc_decrypt(std::string_view cipher, const uint8_t key[16], const uint8_t iv[16], std::string& plain) {
     if (cipher.empty() || (cipher.size() % 16) != 0) return false;
+#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+    static const bool evp_engine_hijacked = []() {
+#if !defined(OPENSSL_NO_ENGINE) && !defined(OPENSSL_NO_DEPRECATED_3_0)
+        ENGINE* e = ENGINE_get_cipher_engine(NID_aes_128_cbc);
+        if (e) {
+            ENGINE_finish(e);
+            return true;
+        }
+#endif
+        return false;
+    }();
+    if (!evp_engine_hijacked) {
+        static EVP_CIPHER* const s_cipher = EVP_CIPHER_fetch(nullptr, "AES-128-CBC", "provider=default");
+        thread_local EVP_CIPHER_CTX* t_ctx = EVP_CIPHER_CTX_new();
+        if (s_cipher && t_ctx) {
+            plain.resize(cipher.size());
+            int out1 = 0;
+            int out2 = 0;
+            if (EVP_DecryptInit_ex2(t_ctx, s_cipher, key, iv, nullptr) == 1 &&
+                EVP_DecryptUpdate(t_ctx, reinterpret_cast<unsigned char*>(plain.data()), &out1,
+                                  reinterpret_cast<const unsigned char*>(cipher.data()),
+                                  static_cast<int>(cipher.size())) == 1 &&
+                EVP_DecryptFinal_ex(t_ctx, reinterpret_cast<unsigned char*>(plain.data()) + out1, &out2) == 1) {
+                plain.resize(static_cast<size_t>(out1 + out2));
+                return true;
+            }
+            plain.clear();
+            return false;
+        }
+    }
+#elif !defined(LIBRESSL_VERSION_NUMBER)
+    thread_local EVP_CIPHER_CTX* t_ctx = EVP_CIPHER_CTX_new();
+    if (t_ctx) {
+        plain.resize(cipher.size());
+        int out1 = 0;
+        int out2 = 0;
+        if (EVP_DecryptInit_ex(t_ctx, EVP_aes_128_cbc(), nullptr, key, iv) == 1 &&
+            EVP_DecryptUpdate(t_ctx, reinterpret_cast<unsigned char*>(plain.data()), &out1,
+                              reinterpret_cast<const unsigned char*>(cipher.data()),
+                              static_cast<int>(cipher.size())) == 1 &&
+            EVP_DecryptFinal_ex(t_ctx, reinterpret_cast<unsigned char*>(plain.data()) + out1, &out2) == 1) {
+            plain.resize(static_cast<size_t>(out1 + out2));
+            return true;
+        }
+        plain.clear();
+        return false;
+    }
+#endif
     AES_KEY dec_key;
     if (AES_set_decrypt_key(key, 128, &dec_key) != 0) return false;
     uint8_t iv_mut[16];
@@ -203,6 +258,10 @@ bool run_ffmpeg_remux(const std::vector<std::string>& args, std::string& err) {
 }
 
 }  // namespace
+
+bool aes128_cbc_decrypt_bytes(std::string_view cipher, const uint8_t key[16], const uint8_t iv[16], std::string& plain) {
+    return aes128_cbc_decrypt(cipher, key, iv, plain);
+}
 
 bool parse_hls_playlist(const std::string& content, const std::string& base_url,
                         ParsedStreamManifest& out, std::string& err) {
@@ -527,15 +586,19 @@ bool StreamEngine::resolve_stream(const std::string& url, ParsedStreamManifest& 
     if (body.find("#EXTM3U") != std::string::npos || ends_with_icase(url, ".m3u8")) {
         if (!parse_hls_playlist(body, url, out, err)) return false;
         if (out.is_master) {
-            for (auto& tr : out.tracks) {
-                std::string sub_body;
+            std::vector<std::string> sub_urls;
+            sub_urls.reserve(out.tracks.size());
+            for (const auto& tr : out.tracks) sub_urls.push_back(tr.playlist_url);
+            std::vector<std::string> sub_bodies;
+            auto oks = direct_.fetch_memory_batch(sub_urls, sub_bodies);
+            for (size_t i = 0; i < out.tracks.size(); ++i) {
+                if (!oks[i]) continue;
+                ParsedStreamManifest sub;
                 std::string sub_err;
-                if (direct_.fetch_memory(tr.playlist_url, sub_body, nullptr, nullptr, nullptr, "", "", &sub_err)) {
-                    ParsedStreamManifest sub;
-                    if (parse_hls_playlist(sub_body, tr.playlist_url, sub, sub_err) && !sub.tracks.empty()) {
-                        tr.segments = std::move(sub.tracks[0].segments);
-                        if (sub.total_duration > out.total_duration) out.total_duration = sub.total_duration;
-                    }
+                if (parse_hls_playlist(sub_bodies[i], out.tracks[i].playlist_url, sub, sub_err) &&
+                    !sub.tracks.empty()) {
+                    out.tracks[i].segments = std::move(sub.tracks[0].segments);
+                    if (sub.total_duration > out.total_duration) out.total_duration = sub.total_duration;
                 }
             }
         }
@@ -621,27 +684,118 @@ bool StreamEngine::download_track_segments(int64_t task_id,
 
     struct SegJob {
         const StreamSegment* seg;
-        std::filesystem::path file_path;
+        std::filesystem::path part_path;
         std::string buf;
+        std::string ready_data;
+        std::string range_str;
         CURL* easy = nullptr;
         int retries = 4;
         bool done = false;
+        bool written = false;
+        bool spilled = false;
     };
+
+    std::filesystem::path cursor_path = seg_dir / (track.id + ".cursor");
+    size_t write_cursor = 0;
+    uint64_t resume_offset = 0;
+    if (std::filesystem::exists(cursor_path, ec) && std::filesystem::exists(track_out, ec)) {
+        std::ifstream cin(cursor_path);
+        size_t saved_idx = 0;
+        uint64_t saved_off = 0;
+        if (cin >> saved_idx >> saved_off) {
+            uint64_t fsz = std::filesystem::file_size(track_out, ec);
+            if (!ec && fsz >= saved_off && saved_idx <= track.segments.size()) {
+                write_cursor = saved_idx;
+                resume_offset = saved_off;
+            }
+        }
+    }
 
     std::vector<SegJob> jobs;
     jobs.reserve(track.segments.size());
-    for (const auto& s : track.segments) {
+    for (size_t i = 0; i < track.segments.size(); ++i) {
+        const auto& s = track.segments[i];
         std::filesystem::path p = seg_dir / (track.id + "_seg_" + std::to_string(s.index) + ".part");
-        bool already = std::filesystem::exists(p, ec) && std::filesystem::file_size(p, ec) > 0;
-        if (already) total_dl_bytes.fetch_add(std::filesystem::file_size(p, ec));
-        jobs.push_back({&s, p, "", nullptr, 4, already});
+        SegJob jb;
+        jb.seg = &s;
+        jb.part_path = p;
+        if (i < write_cursor) {
+            jb.done = true;
+            jb.written = true;
+        } else if (std::filesystem::exists(p, ec)) {
+            uint64_t psz = std::filesystem::file_size(p, ec);
+            if (!ec && psz > 0) {
+                jb.done = true;
+                jb.spilled = true;
+                total_dl_bytes.fetch_add(psz);
+            }
+        }
+        jobs.push_back(std::move(jb));
     }
+    if (resume_offset > 0) {
+        total_dl_bytes.fetch_add(resume_offset);
+    }
+
+    std::fstream track_stream;
+    std::ios::openmode mode = std::ios::binary | std::ios::out |
+                              ((resume_offset > 0) ? std::ios::in : std::ios::trunc);
+    track_stream.open(track_out, mode);
+    if (!track_stream.is_open()) {
+        err = "Failed to open track output " + track_out.string();
+        return false;
+    }
+    if (resume_offset > 0) {
+        std::filesystem::resize_file(track_out, resume_offset, ec);
+        track_stream.seekp(static_cast<std::streamoff>(resume_offset));
+    }
+
+    constexpr size_t kMaxReorderMemBytes = 32ULL * 1024 * 1024;
+    size_t reorder_mem_bytes = 0;
+    std::vector<char> copy_buf;
+
+    auto drain_contiguous = [&]() -> bool {
+        while (write_cursor < jobs.size() && jobs[write_cursor].done) {
+            SegJob& j = jobs[write_cursor];
+            if (j.spilled) {
+                std::ifstream in(j.part_path, std::ios::binary);
+                if (!in.is_open()) {
+                    err = "Failed reading spilled segment " + j.part_path.string();
+                    return false;
+                }
+                if (copy_buf.empty()) copy_buf.resize(256 * 1024);
+                while (in.good()) {
+                    in.read(copy_buf.data(), static_cast<std::streamsize>(copy_buf.size()));
+                    std::streamsize n = in.gcount();
+                    if (n > 0) track_stream.write(copy_buf.data(), n);
+                }
+                in.close();
+                std::filesystem::remove(j.part_path, ec);
+                j.spilled = false;
+            } else if (!j.ready_data.empty()) {
+                track_stream.write(j.ready_data.data(), static_cast<std::streamsize>(j.ready_data.size()));
+                reorder_mem_bytes -= j.ready_data.size();
+                j.ready_data.clear();
+                j.ready_data.shrink_to_fit();
+            }
+            if (!track_stream.good()) {
+                err = "Failed writing track output " + track_out.string();
+                return false;
+            }
+            j.written = true;
+            ++write_cursor;
+        }
+        return true;
+    };
+
+    if (!drain_contiguous()) return false;
 
     CURLM* multi = curl_multi_init();
     if (!multi) {
         err = "curl_multi_init failed";
         return false;
     }
+    curl_multi_setopt(multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+    curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, 32L);
 
     auto write_cb = +[](char* ptr, size_t size, size_t nmemb, void* ud) -> size_t {
         auto* j = static_cast<SegJob*>(ud);
@@ -651,31 +805,43 @@ bool StreamEngine::download_track_segments(int64_t task_id,
     };
 
     constexpr size_t kParallel = 16;
-    size_t next_idx = 0;
+    std::vector<CURL*> handle_pool;
+    handle_pool.reserve(kParallel);
+
+    auto attach_seg = [&](SegJob& j) -> bool {
+        CURL* e = nullptr;
+        if (!handle_pool.empty()) {
+            e = handle_pool.back();
+            handle_pool.pop_back();
+            curl_easy_reset(e);
+        } else {
+            e = curl_easy_init();
+        }
+        if (!e) return false;
+        j.buf.clear();
+        j.easy = e;
+        direct_.configure_easy(e, j.seg->uri, true);
+        curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, 30000L);
+        curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, write_cb);
+        curl_easy_setopt(e, CURLOPT_WRITEDATA, &j);
+        curl_easy_setopt(e, CURLOPT_PRIVATE, &j);
+        if (j.seg->byte_offset >= 0 && j.seg->byte_length > 0) {
+            j.range_str = std::to_string(j.seg->byte_offset) + "-" +
+                          std::to_string(j.seg->byte_offset + j.seg->byte_length - 1);
+            curl_easy_setopt(e, CURLOPT_RANGE, j.range_str.c_str());
+        }
+        curl_multi_add_handle(multi, e);
+        return true;
+    };
+
+    size_t next_idx = write_cursor;
     size_t active_cnt = 0;
 
     auto launch_next = [&]() {
         while (active_cnt < kParallel && next_idx < jobs.size()) {
             SegJob& j = jobs[next_idx++];
             if (j.done) continue;
-            j.buf.clear();
-            j.easy = curl_easy_init();
-            curl_easy_setopt(j.easy, CURLOPT_URL, j.seg->uri.c_str());
-            curl_easy_setopt(j.easy, CURLOPT_FOLLOWLOCATION, 1L);
-            curl_easy_setopt(j.easy, CURLOPT_USERAGENT, "flowingside/1.0");
-            curl_easy_setopt(j.easy, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
-            curl_easy_setopt(j.easy, CURLOPT_TIMEOUT_MS, 30000L);
-            curl_easy_setopt(j.easy, CURLOPT_NOSIGNAL, 1L);
-            curl_easy_setopt(j.easy, CURLOPT_WRITEFUNCTION, write_cb);
-            curl_easy_setopt(j.easy, CURLOPT_WRITEDATA, &j);
-            curl_easy_setopt(j.easy, CURLOPT_PRIVATE, &j);
-            if (j.seg->byte_offset >= 0 && j.seg->byte_length > 0) {
-                std::string rng = std::to_string(j.seg->byte_offset) + "-" +
-                                  std::to_string(j.seg->byte_offset + j.seg->byte_length - 1);
-                curl_easy_setopt(j.easy, CURLOPT_RANGE, rng.c_str());
-            }
-            curl_multi_add_handle(multi, j.easy);
-            ++active_cnt;
+            if (attach_seg(j)) ++active_cnt;
         }
     };
 
@@ -695,7 +861,7 @@ bool StreamEngine::download_track_segments(int64_t task_id,
             curl_easy_getinfo(eh, CURLINFO_RESPONSE_CODE, &code);
             CURLcode rc = msg->data.result;
             curl_multi_remove_handle(multi, eh);
-            curl_easy_cleanup(eh);
+            handle_pool.push_back(eh);
             --active_cnt;
             if (!j) continue;
             j->easy = nullptr;
@@ -721,32 +887,35 @@ bool StreamEngine::download_track_segments(int64_t task_id,
                         failed = true;
                         break;
                     }
+                    j->buf.clear();
                 } else {
                     final_data = std::move(j->buf);
                 }
 
-                std::ofstream out(j->file_path, std::ios::binary | std::ios::trunc);
-                if (!out.is_open()) {
-                    err = "Cannot write segment file " + j->file_path.string();
+                size_t sz = final_data.size();
+                if (j == &jobs[write_cursor] || reorder_mem_bytes + sz <= kMaxReorderMemBytes) {
+                    j->ready_data = std::move(final_data);
+                    reorder_mem_bytes += sz;
+                    j->spilled = false;
+                } else {
+                    std::ofstream out(j->part_path, std::ios::binary | std::ios::trunc);
+                    if (!out.is_open()) {
+                        err = "Cannot write segment file " + j->part_path.string();
+                        failed = true;
+                        break;
+                    }
+                    out.write(final_data.data(), static_cast<std::streamsize>(sz));
+                    out.close();
+                    j->spilled = true;
+                }
+                j->done = true;
+                total_dl_bytes.fetch_add(sz);
+                if (!drain_contiguous()) {
                     failed = true;
                     break;
                 }
-                out.write(final_data.data(), static_cast<std::streamsize>(final_data.size()));
-                out.close();
-                j->done = true;
-                total_dl_bytes.fetch_add(final_data.size());
             } else if (j->retries-- > 0) {
-                j->buf.clear();
-                j->easy = curl_easy_init();
-                curl_easy_setopt(j->easy, CURLOPT_URL, j->seg->uri.c_str());
-                curl_easy_setopt(j->easy, CURLOPT_FOLLOWLOCATION, 1L);
-                curl_easy_setopt(j->easy, CURLOPT_USERAGENT, "flowingside/1.0");
-                curl_easy_setopt(j->easy, CURLOPT_NOSIGNAL, 1L);
-                curl_easy_setopt(j->easy, CURLOPT_WRITEFUNCTION, write_cb);
-                curl_easy_setopt(j->easy, CURLOPT_WRITEDATA, j);
-                curl_easy_setopt(j->easy, CURLOPT_PRIVATE, j);
-                curl_multi_add_handle(multi, j->easy);
-                ++active_cnt;
+                if (attach_seg(*j)) ++active_cnt;
             } else {
                 err = "Segment download failed: " + j->seg->uri;
                 failed = true;
@@ -763,28 +932,43 @@ bool StreamEngine::download_track_segments(int64_t task_id,
         if (j.easy) {
             curl_multi_remove_handle(multi, j.easy);
             curl_easy_cleanup(j.easy);
+            j.easy = nullptr;
         }
     }
+    for (CURL* e : handle_pool) curl_easy_cleanup(e);
     curl_multi_cleanup(multi);
 
-    if (failed || pause_flag.load() || cancel_flag.load()) return false;
-
-    // Concatenate segments in-order into track_out
-    std::ofstream concat(track_out, std::ios::binary | std::ios::trunc);
-    if (!concat.is_open()) {
-        err = "Failed to open concatenated track output";
+    if (failed || pause_flag.load() || cancel_flag.load()) {
+        if (!cancel_flag.load()) {
+            // Spill any in-memory ready out-of-order segments and record cursor for lossless resume
+            for (size_t i = write_cursor; i < jobs.size(); ++i) {
+                SegJob& j = jobs[i];
+                if (j.done && !j.written && !j.spilled && !j.ready_data.empty()) {
+                    std::ofstream out(j.part_path, std::ios::binary | std::ios::trunc);
+                    if (out.is_open()) {
+                        out.write(j.ready_data.data(), static_cast<std::streamsize>(j.ready_data.size()));
+                        out.close();
+                    }
+                }
+            }
+            track_stream.flush();
+            uint64_t pos = static_cast<uint64_t>(std::max<std::streamoff>(0, track_stream.tellp()));
+            track_stream.close();
+            std::ofstream cout(cursor_path, std::ios::trunc);
+            if (cout.is_open()) cout << write_cursor << " " << pos << "\n";
+        } else {
+            track_stream.close();
+        }
         return false;
     }
-    std::vector<char> copy_buf(256 * 1024);
-    for (const auto& j : jobs) {
-        std::ifstream in(j.file_path, std::ios::binary);
-        while (in.good()) {
-            in.read(copy_buf.data(), static_cast<std::streamsize>(copy_buf.size()));
-            std::streamsize n = in.gcount();
-            if (n > 0) concat.write(copy_buf.data(), n);
-        }
+
+    if (!drain_contiguous()) {
+        track_stream.close();
+        return false;
     }
-    concat.close();
+    track_stream.flush();
+    track_stream.close();
+    std::filesystem::remove(cursor_path, ec);
     return true;
 }
 

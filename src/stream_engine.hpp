@@ -45,9 +45,10 @@ struct ParsedStreamManifest {
     std::vector<StreamTrack> tracks;
 };
 
-// Pure manifest parsers (also tested directly in unit tests)
+// Pure manifest parsers & AES-128-CBC decrypt helper (also tested/benchmarked directly)
 bool parse_hls_playlist(const std::string& content, const std::string& base_url, ParsedStreamManifest& out, std::string& err);
 bool parse_dash_mpd(const std::string& xml_content, const std::string& base_url, ParsedStreamManifest& out, std::string& err);
+bool aes128_cbc_decrypt_bytes(std::string_view cipher, const uint8_t key[16], const uint8_t iv[16], std::string& plain);
 
 class StreamEngine {
 public:

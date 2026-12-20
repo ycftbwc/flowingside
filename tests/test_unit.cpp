@@ -5,11 +5,20 @@
 #include "json.hpp"
 #include "remote_api.hpp"
 #include "remote_compat.hpp"
+#include "soulseek_engine.hpp"
 #include "stream_engine.hpp"
 #include "ytdlp_engine.hpp"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#define OPENSSL_SUPPRESS_DEPRECATED
+#include <openssl/aes.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -386,7 +395,411 @@ static void test_remote_compat_helpers() {
     assert(!decode_http_chunked("zz\r\nbad\r\n0\r\n\r\n", decoded, incomplete));
     assert(!incomplete);
 
+    // Build mock RemoteCompatDeps for direct Transmission / aria2 schema verification
+    TaskRecord sample;
+    sample.id = 7;
+    sample.type = "torrent";
+    sample.source = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    sample.name = "SamplePack";
+    sample.location = "/tmp";
+    sample.status = "downloading";
+    sample.created_at = 1700000000;
+    sample.started_at = 1700000010;
+    sample.total_bytes = 2000;
+    sample.downloaded_bytes = 500;
+    sample.speed_bps = 1234.0;
+    sample.eta_seconds = 12;
+
+    std::vector<TaskRecord> store = {sample};
+    std::string dl_dir = "/tmp";
+    RemoteCompatDeps deps;
+    deps.get_download_dir = [&]() { return dl_dir; };
+    deps.set_download_dir = [&](const std::string& d) { dl_dir = d; };
+    deps.get_session_id = []() { return std::string("unit-test-sid"); };
+    deps.get_listen_port = []() { return 51413; };
+    deps.get_dht_enabled = []() { return true; };
+    deps.check_secret_token = [](const std::string& tok) { return tok == "sec"; };
+    deps.list_tasks = [&]() { return store; };
+    deps.get_task = [&](int64_t id) -> std::optional<TaskRecord> {
+        for (const auto& t : store) if (t.id == id) return t;
+        return std::nullopt;
+    };
+    deps.get_torrent_details = [](int64_t, const std::string&) {
+        Json ti = Json::object();
+        ti["info_hash"] = "0123456789abcdef0123456789abcdef01234567";
+        ti["creation_date"] = int64_t(1699999000);
+        ti["comment"] = "unit comment";
+        ti["creator"] = "unit creator";
+        ti["webseeds_sending"] = int64_t(0);
+        Json tr = Json::object();
+        tr["url"] = "udp://tracker.example:6969/announce";
+        tr["tier"] = int64_t(0);
+        Json trs = Json::array();
+        trs.push_back(tr);
+        ti["trackers"] = trs;
+        return ti;
+    };
+    deps.add_tracker = [](int64_t, const std::string&) { return true; };
+
+    auto tr_call = [&](const Json& body) -> Json {
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/transmission/rpc";
+        req.raw_body = body.dump();
+        req.http_authed = true;
+        HttpResponse resp = handle_transmission_rpc(req, deps);
+        assert(resp.status_code == 200);
+        return Json::parse(resp.body);
+    };
+
+    // session-get contains all Tremotesf ServerSettings fields & valid alt-speed-time-day
+    Json sg = tr_call(Json::parse(R"({"method":"session-get"})"));
+    const Json& sga = sg.get("arguments");
+    assert(sga.get("rename-partial-files").is_bool());
+    assert(sga.get("peer-limit-per-torrent").is_int());
+    assert(sga.get("peer-limit-global").is_int());
+    assert(sga.get("queue-stalled-enabled").is_bool());
+    assert(sga.get("queue-stalled-minutes").is_int());
+    assert(sga.get("alt-speed-time-enabled").is_bool());
+    assert(sga.get("alt-speed-time-begin").is_int());
+    assert(sga.get("alt-speed-time-end").is_int());
+    assert(sga.get("alt-speed-time-day").as_int() == 127);
+
+    // session-get fields filter
+    Json sgf = tr_call(Json::parse(R"({"method":"session-get","arguments":{"fields":["rpc-version","version"]}})"));
+    assert(sgf.get("arguments").as_object().size() == 2);
+
+    // torrent-get format=table populated
+    Json tgt = tr_call(Json::parse(R"({"method":"torrent-get","arguments":{"format":"table","fields":["id","name","webseedsSendingToUs","dateCreated","comment","creator","peer-limit","desiredAvailable","trackerList","trackerStats"]}})"));
+    const auto& rows = tgt.get("arguments").get("torrents").as_array();
+    assert(rows.size() == 2);
+    assert(rows[0].is_array() && rows[1].is_array());
+    assert(rows[0].as_array().size() == 10 && rows[1].as_array().size() == 10);
+    assert(rows[0].as_array()[0].as_string() == "id");
+    assert(rows[1].as_array()[0].as_int() == 7);
+    assert(rows[1].as_array()[2].is_int());
+    assert(rows[1].as_array()[3].as_int() == 1699999000);
+    assert(rows[1].as_array()[4].as_string() == "unit comment");
+    assert(rows[1].as_array()[5].as_string() == "unit creator");
+    assert(rows[1].as_array()[6].as_int() == 200);
+    assert(rows[1].as_array()[7].as_int() == 1500);
+    assert(rows[1].as_array()[8].as_string() == "udp://tracker.example:6969/announce");
+    const auto& tstats = rows[1].as_array()[9].as_array();
+    assert(tstats.size() == 1);
+    assert(tstats[0].get("announceState").is_int());
+    assert(tstats[0].get("lastAnnounceTime").is_int());
+    assert(tstats[0].get("nextAnnounceTime").is_int());
+
+    // torrent-get format=table empty still emits header array at row 0
+    store.clear();
+    Json tge = tr_call(Json::parse(R"({"method":"torrent-get","arguments":{"format":"table","fields":["id","name"]}})"));
+    assert(tge.get("arguments").get("torrents").as_array().size() == 1);
+    assert(tge.get("arguments").get("torrents").as_array()[0].as_array().size() == 2);
+    store.push_back(sample);
+
+    // Transmission 4.1 JSON-RPC 2.0 format on /transmission/rpc
+    Json j2 = tr_call(Json::parse(R"({"jsonrpc":"2.0","id":9,"method":"session_get","params":{"fields":["rpc-version"]}})"));
+    assert(j2.get("jsonrpc").as_string() == "2.0");
+    assert(j2.get("id").as_int() == 9);
+    assert(j2.get("result").get("rpc-version").as_int() == 17);
+
+    // aria2: system.listMethods without token, tellStatus always includes infoHash for torrents, new methods
+    auto a2_call = [&](const std::string& raw) -> Json {
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/jsonrpc";
+        req.raw_body = raw;
+        HttpResponse resp = handle_aria2_jsonrpc(req, deps);
+        assert(resp.status_code == 200);
+        return Json::parse(resp.body);
+    };
+    Json lm = a2_call(R"({"jsonrpc":"2.0","id":1,"method":"system.listMethods","params":[]})");
+    assert(lm.get("result").as_array().size() > 10);
+    Json ts = a2_call(R"({"jsonrpc":"2.0","id":2,"method":"aria2.tellStatus","params":["token:sec","0000000000000007"]})");
+    assert(ts.get("result").get("infoHash").as_string() == "0123456789abcdef0123456789abcdef01234567");
+    assert(ts.get("result").get("verifiedLength").as_string() == "0");
+    assert(ts.get("result").get("verifyIntegrityPending").as_string() == "false");
+    Json gs = a2_call(R"({"jsonrpc":"2.0","id":3,"method":"aria2.getServers","params":["token:sec","0000000000000007"]})");
+    assert(gs.get("result").is_array());
+    Json cp = a2_call(R"({"jsonrpc":"2.0","id":4,"method":"aria2.changePosition","params":["token:sec","0000000000000007",0,"POS_SET"]})");
+    assert(cp.get("result").as_int() == 0);
+
     std::cout << "[PASS] remote_compat_helpers\n";
+}
+
+static void test_soulseek_helpers(const std::filesystem::path& tmp_dir) {
+    // Official SLSKPROTOCOL.md MD5 test vector
+    assert(md5_hex("usernamepassword") == "d51c9a7e9353746a6020f9602d452929");
+
+    // Source classification & parsing
+    assert(classify_source("slsk:synthwave") == SourceKind::Soulseek);
+    assert(classify_source("slsksearch:daft punk") == SourceKind::Soulseek);
+    assert(classify_source("slskalbum:discovery flac") == SourceKind::Soulseek);
+    assert(classify_source("slsk://alice/Music/01.flac") == SourceKind::Soulseek);
+    assert(derive_name_from_source("slsk:synthwave") == "synthwave");
+    assert(derive_name_from_source("slsk://alice/Music/Track%2001.flac") == "Track 01.flac");
+
+    auto s1 = parse_slsk_source("slsk:ambient");
+    assert(s1.kind == SlskSourceSpec::Kind::Search && s1.query == "ambient");
+    auto s2 = parse_slsk_source("slskalbum:Boards of Canada");
+    assert(s2.kind == SlskSourceSpec::Kind::AlbumSearch && s2.query == "Boards of Canada");
+    auto s3 = parse_slsk_source("slsk://alice");
+    assert(s3.kind == SlskSourceSpec::Kind::UserBrowse && s3.target_user == "alice");
+    auto s4 = parse_slsk_source("slsk://u:p@127.0.0.1:2242/alice/Music/01%20Song.flac");
+    assert(s4.kind == SlskSourceSpec::Kind::UserFile);
+    assert(s4.login_user == "u" && s4.login_pass == "p");
+    assert(s4.server_host == "127.0.0.1" && s4.server_port == 2242);
+    assert(s4.target_user == "alice" && s4.remote_path == "Music\\01 Song.flac");
+
+    // Binary packing & reversed-octet IPv4
+    SlskWriter w;
+    w.u8(7);
+    w.u16(0x1234);
+    w.u32(0x89abcdefu);
+    w.u64(0x0102030405060708ULL);
+    w.boolean(true);
+    w.str("hello");
+    assert(w.ipv4("127.0.0.1"));
+    const auto& b = w.bytes();
+    // Last 4 bytes must be 01 00 00 7f
+    assert(b[b.size() - 4] == 1 && b[b.size() - 3] == 0 && b[b.size() - 2] == 0 && b[b.size() - 1] == 127);
+
+    SlskReader r(b);
+    uint8_t vu8 = 0; uint16_t vu16 = 0; uint32_t vu32 = 0; uint64_t vu64 = 0;
+    bool vb = false; std::string vs, vip;
+    assert(r.u8(vu8) && vu8 == 7);
+    assert(r.u16(vu16) && vu16 == 0x1234);
+    assert(r.u32(vu32) && vu32 == 0x89abcdefu);
+    assert(r.u64(vu64) && vu64 == 0x0102030405060708ULL);
+    assert(r.boolean(vb) && vb);
+    assert(r.str(vs) && vs == "hello");
+    assert(r.ipv4(vip) && vip == "127.0.0.1");
+    assert(r.eof());
+
+    // SearchResponse (code 9) zlib roundtrip
+    SlskSearchResponse sr;
+    sr.username = "alice";
+    sr.token = 42;
+    sr.slots_free = true;
+    sr.upload_speed = 500000;
+    sr.queue_len = 0;
+    SlskFileEntry fe;
+    fe.path = "@@abc\\Music\\Track.flac";
+    fe.size = 123456;
+    fe.sample_rate = 44100;
+    fe.bit_depth = 16;
+    sr.results.push_back(fe);
+    auto zsr = slsk_pack_search_response(sr);
+    SlskSearchResponse sr2;
+    assert(slsk_parse_search_response(zsr.data(), zsr.size(), sr2));
+    assert(sr2.username == "alice" && sr2.token == 42 && sr2.slots_free && sr2.upload_speed == 500000);
+    assert(sr2.results.size() == 1 && sr2.results[0].size == 123456 && sr2.results[0].sample_rate == 44100);
+
+    // SharedFileListResponse (code 5) zlib roundtrip
+    SlskSharedFolder sf;
+    sf.folder = "@@abc\\Album";
+    SlskFileEntry sfe;
+    sfe.path = "01.mp3";
+    sfe.size = 9000;
+    sfe.bitrate = 320;
+    sf.files.push_back(sfe);
+    auto zsf = slsk_pack_shared_file_list({sf});
+    std::vector<SlskSharedFolder> sf2;
+    assert(slsk_parse_shared_file_list(zsf.data(), zsf.size(), sf2));
+    assert(sf2.size() == 1 && sf2[0].folder == "@@abc\\Album" && sf2[0].files[0].bitrate == 320);
+
+    // Multi-source grouping & ranking (free slot + speed + cached penalty)
+    SlskSearchResponse r_slow = sr;
+    r_slow.username = "slow_queued";
+    r_slow.slots_free = false;
+    r_slow.queue_len = 5;
+    r_slow.upload_speed = 100000;
+
+    SlskSearchResponse r_denied = sr;
+    r_denied.username = "denied_peer";
+    r_denied.slots_free = true;
+    r_denied.upload_speed = 1500000;  // 3x faster than alice, but 2 cached denials must drop it below alice
+
+    CacheDB db(tmp_dir / "slsk_cache.db");
+    db.record_slsk_transfer_result("denied_peer", false, true, 0.0);
+    db.record_slsk_transfer_result("denied_peer", false, true, 0.0);
+    db.upsert_slsk_search_cache("search:test", R"({"kind":"soulseek","files":[]})");
+    db.upsert_slsk_user_shares("alice", R"({"kind":"soulseek","files":[]})");
+    assert(db.get_slsk_search_cache("search:test").has_value());
+    assert(db.get_slsk_user_shares("alice").has_value());
+    assert(db.get_cache_stats().get("slsk_peers").as_int(0) == 1);
+
+    auto grouped = slsk_group_search_results({r_slow, r_denied, sr}, [&](const std::string& u) {
+        return db.get_slsk_peer(u);
+    });
+    assert(grouped.size() == 1);
+    assert(grouped[0].candidates.size() == 3);
+    assert(grouped[0].candidates[0].username == "alice");  // free slot & no denials beats both!
+
+    std::cout << "[PASS] soulseek_helpers\n";
+}
+
+static void test_disk_writer_interleaved_overlap(const std::filesystem::path& tmp_dir) {
+    constexpr size_t kStreams = 16;
+    constexpr size_t kStreamLen = 256 * 1024;
+    constexpr size_t kChunk = 32 * 1024;
+    constexpr size_t kTotal = kStreams * kStreamLen;
+    std::string expected(kTotal, '\0');
+    auto p = tmp_dir / "interleaved_test.bin";
+
+    DiskWriter dw;
+    std::string err;
+    assert(dw.open(p, kTotal, true, err));
+    for (size_t c = 0; c < kStreamLen / kChunk; ++c) {
+        for (size_t s = 0; s < kStreams; ++s) {
+            size_t off = s * kStreamLen + c * kChunk;
+            char byte = static_cast<char>('A' + ((s + c) % 26));
+            std::string chunk(kChunk, byte);
+            std::memcpy(expected.data() + off, chunk.data(), kChunk);
+            assert(dw.write_at(off, chunk.data(), chunk.size(), err));
+        }
+    }
+    // Overlapping overwrite across coalesce boundary
+    std::string patch(48 * 1024, '#');
+    size_t patch_off = kStreamLen - 16 * 1024;
+    std::memcpy(expected.data() + patch_off, patch.data(), patch.size());
+    assert(dw.write_at(patch_off, patch.data(), patch.size(), err));
+    assert(dw.close(err));
+
+    std::ifstream in(p, std::ios::binary);
+    std::string actual((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    assert(actual.size() == expected.size());
+    assert(sha256_hex(actual) == sha256_hex(expected));
+    std::cout << "[PASS] disk_writer_interleaved_overlap\n";
+}
+
+static void test_aes128_cbc_decrypt() {
+    const uint8_t key[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+    const uint8_t iv[16] = {15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
+    std::string plain = "flowingside AES-128-CBC unit test payload!";
+    size_t pad = 16 - (plain.size() % 16);
+    std::string padded = plain + std::string(pad, static_cast<char>(pad));
+    std::string cipher(padded.size(), '\0');
+
+    AES_KEY enc;
+    AES_set_encrypt_key(key, 128, &enc);
+    uint8_t iv_mut[16];
+    std::memcpy(iv_mut, iv, 16);
+    AES_cbc_encrypt(reinterpret_cast<const unsigned char*>(padded.data()),
+                    reinterpret_cast<unsigned char*>(cipher.data()),
+                    padded.size(), &enc, iv_mut, AES_ENCRYPT);
+
+    std::string out;
+    assert(aes128_cbc_decrypt_bytes(cipher, key, iv, out));
+    assert(out == plain);
+
+    // Corrupt final ciphertext block -> padding validation must fail
+    std::string bad = cipher;
+    bad.back() ^= 0xFF;
+    assert(!aes128_cbc_decrypt_bytes(bad, key, iv, out));
+    // Non-block-aligned input must fail
+    assert(!aes128_cbc_decrypt_bytes("short", key, iv, out));
+    std::cout << "[PASS] aes128_cbc_decrypt\n";
+}
+
+static void test_remote_api_keep_alive() {
+    std::string decoded;
+    bool incomplete = false;
+    size_t consumed = 0;
+    std::string raw_chunked = "2\r\nhi\r\n0\r\n\r\nEXTRA";
+    assert(decode_http_chunked(raw_chunked, decoded, incomplete, &consumed));
+    assert(decoded == "hi" && consumed == 12 && !incomplete);
+
+    Config cfg;
+    cfg.remote.enabled = true;
+    cfg.remote.bind = "127.0.0.1";
+    cfg.remote.port = 0;
+    cfg.remote.token = "tok";
+    int calls = 0;
+    RemoteApi api(cfg, [&](const HttpRequest& req) {
+        ++calls;
+        Json j = Json::object();
+        j["n"] = calls;
+        j["len"] = static_cast<int64_t>(req.raw_body.size());
+        return HttpResponse::json(j, 200);
+    });
+    assert(api.start());
+
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(api.port()));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    auto do_req = [&](const std::string& r) {
+        assert(safe_send(fd, r.data(), r.size()) == static_cast<ssize_t>(r.size()));
+        std::string resp;
+        char buf[2048];
+        while (true) {
+            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            assert(n > 0);
+            resp.append(buf, static_cast<size_t>(n));
+            if (size_t he = resp.find("\r\n\r\n"); he != std::string::npos) {
+                size_t p = resp.find("Content-Length: ");
+                assert(p != std::string::npos && p < he);
+                size_t cl = static_cast<size_t>(std::strtoull(resp.c_str() + p + 16, nullptr, 10));
+                if (resp.size() >= he + 4 + cl) return resp;
+            }
+        }
+    };
+
+    const std::string req1 =
+        "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\n{}";
+    std::string r1 = do_req(req1);
+    assert(r1.find("Connection: keep-alive") != std::string::npos);
+    assert(r1.find("\"n\":1") != std::string::npos);
+
+    const std::string req2 =
+        "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 4\r\n\r\n[12]";
+    std::string r2 = do_req(req2);
+    assert(r2.find("Connection: close") != std::string::npos);
+    assert(r2.find("\"n\":2") != std::string::npos && r2.find("\"len\":4") != std::string::npos);
+
+    ::close(fd);
+    api.stop();
+    std::cout << "[PASS] remote_api_keep_alive\n";
+}
+
+static void test_cache_db_batches(const std::filesystem::path& tmp_dir) {
+    CacheDB db(tmp_dir / "batch_test.db");
+    std::vector<PeerRecord> peers;
+    for (int i = 0; i < 20; ++i) {
+        PeerRecord pr;
+        pr.info_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        pr.ip = "198.51.100." + std::to_string(i + 1);
+        pr.port = 60000 + i;
+        pr.avg_speed_bps = static_cast<double>((i + 1) * 1000);
+        pr.success_count = 1;
+        peers.push_back(std::move(pr));
+    }
+    db.upsert_peers_batch(peers);
+    auto got_peers = db.get_peers_for_hash("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", 50);
+    assert(got_peers.size() == 20);
+    assert(got_peers[0].avg_speed_bps == 20000.0);
+
+    std::vector<SlskPeerRecord> speers;
+    for (int i = 0; i < 10; ++i) {
+        SlskPeerRecord sp;
+        sp.username = "u" + std::to_string(i);
+        sp.ip = "203.0.113." + std::to_string(i + 1);
+        sp.port = 2234;
+        sp.reported_bps = static_cast<double>(i * 50000);
+        speers.push_back(std::move(sp));
+    }
+    db.upsert_slsk_peers_batch(speers);
+    auto sp9 = db.get_slsk_peer("u9");
+    assert(sp9.has_value() && sp9->port == 2234 && sp9->reported_bps == 450000.0);
+    // Repeated prepared statement call check
+    auto sp9_again = db.get_slsk_peer("u9");
+    assert(sp9_again.has_value() && sp9_again->ip == "203.0.113.10");
+    std::cout << "[PASS] cache_db_batches\n";
 }
 
 int main() {
@@ -404,6 +817,11 @@ int main() {
     test_disk_writer(tmp_dir);
     test_ytdlp_helpers(tmp_dir);
     test_remote_compat_helpers();
+    test_soulseek_helpers(tmp_dir);
+    test_disk_writer_interleaved_overlap(tmp_dir);
+    test_aes128_cbc_decrypt();
+    test_remote_api_keep_alive();
+    test_cache_db_batches(tmp_dir);
 
     std::filesystem::remove_all(tmp_dir, ec);
     std::cout << "ALL C++ UNIT TESTS PASSED!\n";

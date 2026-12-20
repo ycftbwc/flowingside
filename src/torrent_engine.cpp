@@ -1,5 +1,6 @@
 #include "torrent_engine.hpp"
 #include "common.hpp"
+#include "version.hpp"
 
 #include <arpa/inet.h>
 #include <curl/curl.h>
@@ -137,7 +138,7 @@ bool download_torrent_url(const std::string& url, std::vector<char>& out, std::s
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 20000L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "flowingside/1.0");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_vec_write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -156,8 +157,40 @@ bool download_torrent_url(const std::string& url, std::vector<char>& out, std::s
     return !out.empty();
 }
 
+const lt::file_storage& ti_files(const lt::torrent_info& ti) {
+#if LIBTORRENT_VERSION_NUM >= 20100
+    return ti.layout();
+#else
+    return ti.files();
+#endif
+}
+
+lt::tcp::endpoint peer_remote_ep(const lt::peer_info& pi) {
+#if LIBTORRENT_VERSION_NUM >= 20100
+    return pi.remote_endpoint();
+#else
+    return pi.ip;
+#endif
+}
+
+constexpr lt::peer_flags_t kPeerOutgoingFlag =
+#if LIBTORRENT_VERSION_NUM >= 20100
+    lt::peer_info::outgoing_connection;
+#else
+    lt::peer_info::local_connection;
+#endif
+
+std::string make_magnet_uri_from_ti(const lt::torrent_info& ti) {
+    lt::add_torrent_params m;
+    m.info_hashes = ti.info_hashes();
+    m.name = ti.name();
+    return lt::make_magnet_uri(m);
+}
+
 TorrentMetaRecord build_meta_record(const lt::torrent_info& ti, const std::string& source_key,
-                                    const std::vector<uint8_t>& raw_torrent) {
+                                    const std::vector<uint8_t>& raw_torrent,
+                                    const lt::add_torrent_params* atp = nullptr,
+                                    const lt::torrent_handle* handle = nullptr) {
     TorrentMetaRecord r;
     const auto& ih = ti.info_hashes();
     if (ih.has_v1()) r.info_hash_v1 = hash_to_hex(ih.v1);
@@ -169,12 +202,12 @@ TorrentMetaRecord build_meta_record(const lt::torrent_info& ti, const std::strin
     r.piece_length = ti.piece_length();
     r.num_pieces = ti.num_pieces();
     r.is_private = ti.priv();
-    r.magnet_uri = lt::make_magnet_uri(ti);
+    r.magnet_uri = make_magnet_uri_from_ti(ti);
     r.raw_torrent = raw_torrent;
     r.updated_at = now_unix();
 
     Json files = Json::array();
-    const auto& fs = ti.files();
+    const auto& fs = ti_files(ti);
     for (int i = 0; i < fs.num_files(); ++i) {
         lt::file_index_t idx(i);
         if (fs.pad_file_at(idx)) continue;
@@ -187,17 +220,28 @@ TorrentMetaRecord build_meta_record(const lt::torrent_info& ti, const std::strin
     r.files_json = files.dump();
 
     Json trks = Json::array();
-    for (const auto& ae : ti.trackers()) {
-        Json tj = Json::object();
-        tj["url"] = ae.url;
-        tj["tier"] = static_cast<int>(ae.tier);
-        trks.push_back(std::move(tj));
+    if (handle && handle->is_valid()) {
+        for (const auto& ae : handle->trackers()) {
+            Json tj = Json::object();
+            tj["url"] = ae.url;
+            tj["tier"] = static_cast<int>(ae.tier);
+            trks.push_back(std::move(tj));
+        }
+    } else if (atp) {
+        for (size_t i = 0; i < atp->trackers.size(); ++i) {
+            Json tj = Json::object();
+            tj["url"] = atp->trackers[i];
+            tj["tier"] = (i < atp->tracker_tiers.size()) ? atp->tracker_tiers[i] : 0;
+            trks.push_back(std::move(tj));
+        }
     }
     r.trackers_json = trks.dump();
 
     Json ws = Json::array();
-    for (const auto& w : ti.web_seeds()) {
-        ws.push_back(w.url);
+    if (handle && handle->is_valid()) {
+        for (const auto& u : handle->url_seeds()) ws.push_back(u);
+    } else if (atp) {
+        for (const auto& u : atp->url_seeds) ws.push_back(u);
     }
     r.web_seeds_json = ws.dump();
     return r;
@@ -248,7 +292,7 @@ std::vector<uint8_t> serialize_torrent_from_handle(const lt::torrent_handle& h) 
 void apply_selection_to_handle(const lt::torrent_handle& h, const std::string& spec) {
     auto tf = h.torrent_file();
     if (!tf) return;
-    const auto& fs = tf->files();
+    const auto& fs = ti_files(*tf);
     int n = fs.num_files();
     if (n <= 0) return;
 
@@ -279,6 +323,9 @@ struct TorrentEngine::Impl {
         std::string location_base;
         std::string info_hash;
         std::string output_filename;
+        int64_t creation_date = 0;
+        std::string comment;
+        std::string creator;
         bool completion_reported = false;
     };
 
@@ -302,6 +349,7 @@ struct TorrentEngine::Impl {
 
     std::atomic<bool> running{false};
     std::thread alert_thread;
+    std::chrono::steady_clock::time_point last_peer_harvest_{};
     std::mutex mu;
     std::unordered_map<lt::torrent_handle, ActiveTorrent> by_handle;
     std::unordered_map<int64_t, lt::torrent_handle> by_task_id;
@@ -345,7 +393,7 @@ void TorrentEngine::Impl::handle_alert(lt::alert* a) {
         if (!tf) return;
 
         auto raw = serialize_torrent_from_handle(h);
-        auto meta = build_meta_record(*tf, "", raw);
+        auto meta = build_meta_record(*tf, "", raw, nullptr, &h);
         db.upsert_torrent_meta(meta);
 
         std::shared_ptr<ProbeWaiter> waiter;
@@ -455,6 +503,12 @@ void TorrentEngine::Impl::handle_alert(lt::alert* a) {
     }
 
     if (auto* sua = lt::alert_cast<lt::state_update_alert>(a)) {
+        auto now_sc = std::chrono::steady_clock::now();
+        bool do_harvest = (now_sc - last_peer_harvest_) >= std::chrono::seconds(10);
+        if (do_harvest) last_peer_harvest_ = now_sc;
+        std::vector<PeerRecord> peer_batch;
+        int64_t harvest_ts = do_harvest ? now_unix() : 0;
+
         for (const auto& st : sua->status) {
             ActiveTorrent copy;
             bool found = false;
@@ -470,23 +524,24 @@ void TorrentEngine::Impl::handle_alert(lt::alert* a) {
             }
             if (!found) continue;
 
-            // Harvest active peers into discovered_peers cache
-            if (st.num_peers > 0 && st.handle.is_valid()) {
+            // Harvest active peers into discovered_peers cache in a single batched transaction every 10s
+            if (do_harvest && st.num_peers > 0 && st.handle.is_valid()) {
                 std::vector<lt::peer_info> peers;
                 st.handle.get_peer_info(peers);
                 int harvested = 0;
                 for (const auto& pi : peers) {
                     if (harvested >= 16) break;
                     if (pi.down_speed > 4096 || (pi.flags & lt::peer_info::interesting)) {
+                        auto ep = peer_remote_ep(pi);
                         PeerRecord pr;
                         pr.info_hash = copy.info_hash;
-                        pr.ip = pi.ip.address().to_string();
-                        pr.port = pi.ip.port();
+                        pr.ip = ep.address().to_string();
+                        pr.port = ep.port();
                         pr.client = pi.client;
                         pr.avg_speed_bps = static_cast<double>(pi.down_speed);
                         pr.success_count = 1;
-                        pr.last_seen = now_unix();
-                        db.upsert_peer(pr);
+                        pr.last_seen = harvest_ts;
+                        peer_batch.push_back(std::move(pr));
                         ++harvested;
                     }
                 }
@@ -532,6 +587,9 @@ void TorrentEngine::Impl::handle_alert(lt::alert* a) {
             upd.seeds = st.num_seeds;
             upd.info_hash = copy.info_hash;
             cb(upd);
+        }
+        if (!peer_batch.empty()) {
+            db.upsert_peers_batch(peer_batch);
         }
     }
 }
@@ -604,7 +662,7 @@ bool TorrentEngine::start(const std::filesystem::path& probe_storage_path) {
                          ",[::]:" + std::to_string(impl_->listen_port);
 
     auto& sp = params.settings;
-    sp.set_str(lt::settings_pack::user_agent, "flowingside/1.0 libtorrent/" LIBTORRENT_VERSION);
+    sp.set_str(lt::settings_pack::user_agent, std::string(kUserAgent) + " libtorrent/" LIBTORRENT_VERSION);
     sp.set_str(lt::settings_pack::listen_interfaces, ifaces);
     sp.set_str(lt::settings_pack::dht_bootstrap_nodes,
                "router.bittorrent.com:6881,dht.transmissionbt.com:6881,"
@@ -653,8 +711,17 @@ bool TorrentEngine::start(const std::filesystem::path& probe_storage_path) {
     sp.set_int(lt::settings_pack::active_seeds, 64);
     sp.set_int(lt::settings_pack::active_limit, 128);
     sp.set_int(lt::settings_pack::active_checking, 4);
-    sp.set_int(lt::settings_pack::max_out_request_queue, 2000);
+    sp.set_int(lt::settings_pack::max_out_request_queue, 3000);
     sp.set_int(lt::settings_pack::max_allowed_in_request_queue, 1000);
+    sp.set_int(lt::settings_pack::request_queue_time, 3);
+    sp.set_int(lt::settings_pack::unchoke_slots_limit, 16);
+    sp.set_int(lt::settings_pack::choking_algorithm, lt::settings_pack::rate_based_choker);
+    sp.set_int(lt::settings_pack::seed_choking_algorithm, lt::settings_pack::fastest_upload);
+    sp.set_bool(lt::settings_pack::piece_extent_affinity, true);
+    sp.set_int(lt::settings_pack::whole_pieces_threshold, 20);
+    sp.set_int(lt::settings_pack::peer_connect_timeout, 7);
+    sp.set_int(lt::settings_pack::handshake_timeout, 8);
+    sp.set_int(lt::settings_pack::inactivity_timeout, 60);
     sp.set_bool(lt::settings_pack::strict_end_game_mode, false);
     sp.set_int(lt::settings_pack::peer_turnover, 8);
     sp.set_int(lt::settings_pack::peer_turnover_cutoff, 80);
@@ -794,7 +861,7 @@ bool TorrentEngine::add_task(const TaskRecord& task, std::string& err) {
         }
         ih_hex = primary_hash_hex(atp.ti->info_hashes());
         is_private = atp.ti->priv();
-        impl_->db.upsert_torrent_meta(build_meta_record(*atp.ti, task.source, raw_torrent));
+        impl_->db.upsert_torrent_meta(build_meta_record(*atp.ti, task.source, raw_torrent, &atp));
 
         if (auto cached = impl_->db.find_torrent_meta_by_hash(ih_hex);
             cached && !cached->resume_data.empty()) {
@@ -829,7 +896,7 @@ bool TorrentEngine::add_task(const TaskRecord& task, std::string& err) {
     atp.flags &= ~lt::torrent_flags::auto_managed;
 
     if (atp.ti && !task.selected_files.empty()) {
-        const auto& fs = atp.ti->files();
+        const auto& fs = ti_files(*atp.ti);
         std::vector<std::string> paths;
         paths.reserve(fs.num_files());
         for (int i = 0; i < fs.num_files(); ++i) paths.push_back(fs.file_path(lt::file_index_t(i)));
@@ -841,6 +908,16 @@ bool TorrentEngine::add_task(const TaskRecord& task, std::string& err) {
             }
         }
     }
+
+#if LIBTORRENT_VERSION_NUM >= 20100
+    int64_t saved_creation_date = static_cast<int64_t>(atp.creation_date);
+    std::string saved_comment = atp.comment;
+    std::string saved_creator = atp.created_by;
+#else
+    int64_t saved_creation_date = atp.ti ? static_cast<int64_t>(atp.ti->creation_date()) : 0;
+    std::string saved_comment = atp.ti ? atp.ti->comment() : "";
+    std::string saved_creator = atp.ti ? atp.ti->creator() : "";
+#endif
 
     lt::error_code aec;
     lt::torrent_handle h = impl_->session->add_torrent(std::move(atp), aec);
@@ -858,7 +935,10 @@ bool TorrentEngine::add_task(const TaskRecord& task, std::string& err) {
         info.location_base = base;
         info.info_hash = ih_hex;
         info.output_filename = task.output_filename;
-        impl_->by_handle[h] = info;
+        info.creation_date = saved_creation_date;
+        info.comment = std::move(saved_comment);
+        info.creator = std::move(saved_creator);
+        impl_->by_handle[h] = std::move(info);
         impl_->by_task_id[task.id] = h;
     }
 
@@ -933,7 +1013,7 @@ bool TorrentEngine::set_file_wanted(int64_t task_id,
     if (!h.is_valid()) return false;
     auto tf = h.torrent_file();
     if (!tf) return false;
-    const auto& fs = tf->files();
+    const auto& fs = ti_files(*tf);
     int n = fs.num_files();
     if (n <= 0) return false;
 
@@ -1021,6 +1101,9 @@ bool TorrentEngine::verify_task(int64_t task_id) {
 Json TorrentEngine::get_task_details(int64_t task_id, const std::string& source_fallback) const {
     lt::torrent_handle h;
     std::string cached_hash;
+    int64_t creation_date = 0;
+    std::string comment;
+    std::string creator;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         auto it = impl_->by_task_id.find(task_id);
@@ -1028,6 +1111,9 @@ Json TorrentEngine::get_task_details(int64_t task_id, const std::string& source_
             h = it->second;
             if (auto hit = impl_->by_handle.find(h); hit != impl_->by_handle.end()) {
                 cached_hash = hit->second.info_hash;
+                creation_date = hit->second.creation_date;
+                comment = hit->second.comment;
+                creator = hit->second.creator;
             }
         }
     }
@@ -1048,20 +1134,62 @@ Json TorrentEngine::get_task_details(int64_t task_id, const std::string& source_
 
         int peers_sending = 0;
         int peers_getting = 0;
+        int webseeds_sending = 0;
         std::vector<lt::peer_info> pinfos;
         h.get_peer_info(pinfos);
+        Json peer_list = Json::array();
         for (const auto& pi : pinfos) {
             if (pi.payload_down_speed > 0) ++peers_sending;
             if (pi.payload_up_speed > 0) ++peers_getting;
+            bool is_webseed = (pi.connection_type == lt::peer_info::web_seed ||
+                               pi.connection_type == lt::peer_info::http_seed);
+            if (is_webseed && pi.payload_down_speed > 0) ++webseeds_sending;
+
+            std::string flags;
+            if (pi.payload_down_speed > 0) flags.push_back('D');
+            else if (pi.flags & lt::peer_info::interesting) flags.push_back('d');
+            if (pi.payload_up_speed > 0) flags.push_back('U');
+            else if (pi.flags & lt::peer_info::remote_interested) flags.push_back('u');
+            if (pi.flags & lt::peer_info::rc4_encrypted || pi.flags & lt::peer_info::plaintext_encrypted) flags.push_back('E');
+            if (pi.flags & kPeerOutgoingFlag) flags.push_back('I');
+            if (pi.flags & lt::peer_info::utp_socket) flags.push_back('T');
+
+            std::string ip_str;
+            int port_num = 0;
+            try {
+                auto ep = peer_remote_ep(pi);
+                ip_str = ep.address().to_string();
+                port_num = static_cast<int>(ep.port());
+            } catch (...) {}
+
+            Json pj = Json::object();
+            pj["address"] = ip_str;
+            pj["port"] = static_cast<int64_t>(port_num);
+            pj["clientName"] = pi.client;
+            pj["rateToClient"] = static_cast<int64_t>(std::max(0, pi.payload_down_speed));
+            pj["rateToPeer"] = static_cast<int64_t>(std::max(0, pi.payload_up_speed));
+            pj["progress"] = std::max(0.0, std::min(1.0, static_cast<double>(pi.progress)));
+            pj["flagStr"] = flags;
+            peer_list.push_back(std::move(pj));
         }
         out["peers_sending"] = peers_sending;
         out["peers_getting"] = peers_getting;
+        out["webseeds_sending"] = webseeds_sending;
+        out["peer_list"] = std::move(peer_list);
 
         Json trks = Json::array();
         for (const auto& ae : h.trackers()) {
             Json tj = Json::object();
             tj["url"] = ae.url;
             tj["tier"] = static_cast<int>(ae.tier);
+            int64_t fails = 0;
+            for (const auto& ep : ae.endpoints) {
+                for (const auto& info : ep.info_hashes) {
+                    fails += info.fails;
+                }
+            }
+            tj["fails"] = fails;
+            tj["verified"] = ae.verified;
             trks.push_back(std::move(tj));
         }
         out["trackers"] = std::move(trks);
@@ -1075,9 +1203,12 @@ Json TorrentEngine::get_task_details(int64_t task_id, const std::string& source_
             out["is_private"] = tf->priv();
             out["piece_count"] = tf->num_pieces();
             out["piece_size"] = tf->piece_length();
-            out["magnet_uri"] = lt::make_magnet_uri(*tf);
+            out["magnet_uri"] = make_magnet_uri_from_ti(*tf);
+            out["creation_date"] = creation_date;
+            out["comment"] = comment;
+            out["creator"] = creator;
 
-            const auto& fs = tf->files();
+            const auto& fs = ti_files(*tf);
             int n = fs.num_files();
             std::vector<int64_t> fp;
             h.file_progress(fp);
@@ -1178,7 +1309,7 @@ Json TorrentEngine::probe_torrent(const std::string& source, int timeout_ms) {
             return eobj;
         }
         std::vector<uint8_t> raw(file_bytes.begin(), file_bytes.end());
-        auto rec = build_meta_record(*atp.ti, source, raw);
+        auto rec = build_meta_record(*atp.ti, source, raw, &atp);
         impl_->db.upsert_torrent_meta(rec);
         auto peers = impl_->db.get_peers_for_hash(
             !rec.info_hash_v2.empty() ? rec.info_hash_v2 : rec.info_hash_v1, 50);

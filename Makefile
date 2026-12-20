@@ -15,14 +15,16 @@ SRCS := $(filter-out src/torrent_engine.cpp, $(wildcard src/*.cpp))
 OBJS := $(patsubst src/%.cpp, build/obj/%.o, $(SRCS))
 LT_OBJ := build/obj/torrent_engine.o
 
-.PHONY: all clean test release native
+.PHONY: all clean test bench release native
 
 all: build/flowingside
 
-release: CXXFLAGS := -std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter -fexceptions -pthread -Isrc
+release: CXXFLAGS := -std=c++23 -O3 -DNDEBUG -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-parameter -fexceptions -pthread -Isrc
+release: LDFLAGS += -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed
 release: all
 
-native: CXXFLAGS := -std=c++23 -O3 -march=native -Wall -Wextra -Wno-unused-parameter -fexceptions -pthread -Isrc
+native: CXXFLAGS := -std=c++23 -O3 -march=native -DNDEBUG -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-parameter -fexceptions -pthread -Isrc
+native: LDFLAGS += -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed
 native: all
 
 build/obj:
@@ -38,9 +40,14 @@ build/flowingside: $(OBJS) $(LT_OBJ)
 	$(CXX) -pthread $^ -o $@ $(LDFLAGS)
 
 test: $(filter-out build/obj/main.o, $(OBJS)) $(LT_OBJ) tests/test_unit.cpp | build/obj
-	$(CXX) $(CXXFLAGS) -MMD -MF build/obj/test_unit.d -c tests/test_unit.cpp -o build/obj/test_unit.o
+	$(CXX) $(CXXFLAGS) -UNDEBUG -MMD -MF build/obj/test_unit.d -c tests/test_unit.cpp -o build/obj/test_unit.o
 	$(CXX) -pthread $(filter-out build/obj/main.o, $(OBJS)) $(LT_OBJ) build/obj/test_unit.o -o build/test_unit $(LDFLAGS)
 	./build/test_unit
+
+bench: $(filter-out build/obj/main.o, $(OBJS)) $(LT_OBJ) tests/bench.cpp | build/obj
+	$(CXX) $(CXXFLAGS) -MMD -MF build/obj/bench.d -c tests/bench.cpp -o build/obj/bench.o
+	$(CXX) -pthread $(filter-out build/obj/main.o, $(OBJS)) $(LT_OBJ) build/obj/bench.o -o build/bench $(LDFLAGS)
+	./build/bench
 
 clean:
 	rm -rf build

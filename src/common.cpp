@@ -1,6 +1,10 @@
 #include "common.hpp"
 
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <openssl/evp.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #if defined(__linux__)
 #include <sys/sysmacros.h>
@@ -195,6 +199,33 @@ std::string sanitize_name(std::string_view name) {
 }
 
 std::string derive_name_from_source(std::string_view source) {
+    std::string raw_trim = trim(source);
+    if (starts_with_icase(raw_trim, "slsksearch:")) {
+        return sanitize_name(trim(raw_trim.substr(11)));
+    }
+    if (starts_with_icase(raw_trim, "slskalbum:")) {
+        return sanitize_name(trim(raw_trim.substr(10)));
+    }
+    if (starts_with_icase(raw_trim, "slsk:") && !starts_with_icase(raw_trim, "slsk://")) {
+        return sanitize_name(trim(raw_trim.substr(5)));
+    }
+    if (starts_with_icase(raw_trim, "slsk://")) {
+        std::string rest = raw_trim.substr(7);
+        size_t at = rest.rfind('@');
+        if (at != std::string::npos) {
+            size_t slash_after_host = rest.find('/', at + 1);
+            if (slash_after_host != std::string::npos) rest = rest.substr(slash_after_host + 1);
+            else rest.clear();
+        }
+        if (starts_with_icase(rest, "search/")) return sanitize_name(url_decode(rest.substr(7)));
+        if (starts_with_icase(rest, "album/")) return sanitize_name(url_decode(rest.substr(6)));
+        while (!rest.empty() && (rest.back() == '/' || rest.back() == '\\')) rest.pop_back();
+        size_t sl = rest.find_last_of("/\\");
+        std::string last = (sl == std::string::npos) ? rest : rest.substr(sl + 1);
+        last = url_decode(last);
+        return sanitize_name(last.empty() ? "soulseek_download" : last);
+    }
+
     std::string s = strip_ytdlp_prefix(source);
     if (is_ytdlp_search_source(s)) {
         size_t colon = s.find(':');
@@ -549,6 +580,22 @@ std::string base64_decode(std::string_view s) {
     return out;
 }
 
+std::string md5_hex(std::string_view data) {
+    unsigned char hash[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(ctx, EVP_md5(), nullptr);
+    EVP_DigestUpdate(ctx, data.data(), data.size());
+    EVP_DigestFinal_ex(ctx, hash, &len);
+    EVP_MD_CTX_free(ctx);
+
+    std::ostringstream oss;
+    for (unsigned int i = 0; i < len; ++i) {
+        oss << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(hash[i]);
+    }
+    return oss.str();
+}
+
 std::string sha256_hex(std::string_view data) {
     unsigned char hash[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
@@ -712,6 +759,12 @@ bool is_known_ytdlp_host(std::string_view host) {
 
 SourceKind classify_source(std::string_view source) {
     std::string s = trim(source);
+    if (starts_with_icase(s, "slsk://") ||
+        starts_with_icase(s, "slsksearch:") ||
+        starts_with_icase(s, "slskalbum:") ||
+        starts_with_icase(s, "slsk:")) {
+        return SourceKind::Soulseek;
+    }
     if (starts_with_icase(s, "ytdlp:")) return SourceKind::YtDlp;
     if (starts_with_icase(s, "magnet:?")) return SourceKind::Magnet;
     if (starts_with_icase(s, "sftp://")) return SourceKind::Sftp;
@@ -746,6 +799,70 @@ SourceKind classify_source(std::string_view source) {
         return SourceKind::YtDlp;
     }
     return SourceKind::DirectUrl;
+}
+
+void set_cloexec(int fd) {
+    int flags = ::fcntl(fd, F_GETFD, 0);
+    if (flags >= 0) ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+void set_nonblock(int fd) {
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+void set_nonblock_cloexec(int fd) {
+    set_nonblock(fd);
+    set_cloexec(fd);
+}
+
+void tune_tcp_socket(int fd, int rcvbuf_bytes, int sndbuf_bytes) {
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    if (rcvbuf_bytes > 0) {
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf_bytes, sizeof(rcvbuf_bytes));
+    }
+    if (sndbuf_bytes > 0) {
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf_bytes, sizeof(sndbuf_bytes));
+    }
+}
+
+ssize_t safe_send(int fd, const void* data, size_t len) {
+#ifdef MSG_NOSIGNAL
+    return ::send(fd, data, len, MSG_NOSIGNAL);
+#else
+    return ::send(fd, data, len, 0);
+#endif
+}
+
+bool preallocate_file(int fd, uint64_t size, bool keep_size) {
+    if (fd < 0 || size == 0) return false;
+#if defined(__linux__)
+    int mode = keep_size ? FALLOC_FL_KEEP_SIZE : 0;
+    if (::fallocate(fd, mode, 0, static_cast<off_t>(size)) == 0) return true;
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+    (void)keep_size;
+    if (::posix_fallocate(fd, 0, static_cast<off_t>(size)) == 0) return true;
+#else
+    (void)keep_size;
+#endif
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < size) {
+        return ::ftruncate(fd, static_cast<off_t>(size)) == 0;
+    }
+    return true;
+}
+
+bool parse_http_header_line(std::string_view line, std::string& out_key_lower, std::string& out_val) {
+    size_t colon = line.find(':');
+    if (colon == std::string_view::npos) return false;
+    out_key_lower = to_lower(trim(line.substr(0, colon)));
+    out_val = trim(line.substr(colon + 1));
+    return !out_key_lower.empty();
 }
 
 void init_logger(const std::filesystem::path& log_file, LogLevel min_level) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -12,7 +13,7 @@ namespace fs_app {
 
 struct Json;
 using JsonArray = std::vector<Json>;
-using JsonObject = std::map<std::string, Json>;
+using JsonObject = std::map<std::string, Json, std::less<>>;
 
 struct Json {
     using Variant = std::variant<std::nullptr_t, bool, int64_t, double, std::string, JsonArray, JsonObject>;
@@ -85,11 +86,11 @@ struct Json {
         return std::get<JsonObject>(data);
     }
 
-    bool contains(const std::string& key) const {
-        if (auto p = std::get_if<JsonObject>(&data)) return p->contains(key);
+    bool contains(std::string_view key) const {
+        if (auto p = std::get_if<JsonObject>(&data)) return p->find(key) != p->end();
         return false;
     }
-    const Json& get(const std::string& key) const {
+    const Json& get(std::string_view key) const {
         static const Json null_json;
         if (auto p = std::get_if<JsonObject>(&data)) {
             auto it = p->find(key);
@@ -99,6 +100,15 @@ struct Json {
     }
     Json& operator[](const std::string& key) {
         return as_object_mut()[key];
+    }
+    Json& operator[](const char* key) {
+        return (*this)[std::string_view(key ? key : "")];
+    }
+    Json& operator[](std::string_view key) {
+        auto& obj = as_object_mut();
+        auto it = obj.find(key);
+        if (it != obj.end()) return it->second;
+        return obj.emplace(std::string(key), Json{}).first->second;
     }
     void push_back(Json v) {
         as_array_mut().push_back(std::move(v));

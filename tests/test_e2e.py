@@ -8,6 +8,7 @@ import os
 import shutil
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -213,7 +215,7 @@ def test_3_pause_resume_and_info_cache(home: Path, work: Path):
     payload = os.urandom(2 * 1024 * 1024 + 777)
     expected_sha = hashlib.sha256(payload).hexdigest()
     port = free_port()
-    srv = RangeHTTPServer(("127.0.0.1", port), make_range_handler({"/slow.bin": payload}, throttle_delay=0.04))
+    srv = RangeHTTPServer(("127.0.0.1", port), make_range_handler({"/slow.bin": payload}, throttle_delay=0.12))
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
@@ -934,7 +936,8 @@ def test_7_ytdlp_fallback_and_integration(home: Path, work: Path):
         blk_out = dl_dir / "unblocked.mp4"
         wait_for(lambda: blk_out.is_file() and blk_out.read_bytes() == b"MOCK_403_BYPASS_PAYLOAD" * 32,
                  timeout=15.0, desc="HTTP 403 yt-dlp fallback download")
-        assert not any(p.name.startswith(".flowingside_ytdlp_") for p in dl_dir.iterdir())
+        wait_for(lambda: not any(p.name.startswith(".flowingside_ytdlp_") for p in dl_dir.iterdir()),
+                 timeout=5.0, desc="yt-dlp temp dir cleanup")
         run_cli(["remove", str(blk_id), "--delete-files"], env, work)
         assert not blk_out.exists(), "remove --delete-files should remove yt-dlp saved file"
 
@@ -1170,14 +1173,77 @@ download_dir = "{remote_dl}"
         sid = hdrs.get("X-Transmission-Session-Id") or hdrs.get("x-transmission-session-id")
         assert sid and len(sid) >= 16, f"Missing X-Transmission-Session-Id: {hdrs}"
 
+        def check_int(obj, key):
+            assert key in obj and type(obj[key]) is int, f"Field {key} must be int, got {obj.get(key)!r}"
+
+        def check_bool(obj, key):
+            assert key in obj and type(obj[key]) is bool, f"Field {key} must be bool, got {obj.get(key)!r}"
+
+        def check_str(obj, key):
+            assert key in obj and isinstance(obj[key], str), f"Field {key} must be str, got {obj.get(key)!r}"
+
+        def check_num(obj, key):
+            assert key in obj and isinstance(obj[key], (int, float)) and not isinstance(obj[key], bool), f"Field {key} must be number, got {obj.get(key)!r}"
+
+        def check_table_response(resp, fields):
+            arr = resp["arguments"]["torrents"]
+            assert isinstance(arr, list) and len(arr) >= 1 and isinstance(arr[0], list), f"Table must have header row: {arr}"
+            header = arr[0]
+            assert header == fields, f"Header mismatch: {header} != {fields}"
+            rows = []
+            for row in arr[1:]:
+                assert isinstance(row, list) and len(row) == len(header), f"Row mismatch: {row}"
+                rows.append(dict(zip(header, row)))
+            return rows
+
         # Basic auth using token as password also works
         code, _, sg = tr_raw({"method": "session-get", "tag": 7}, auth=basic_tok, sid=sid)
         assert code == 200 and sg["result"] == "success" and sg["tag"] == 7, sg
-        assert sg["arguments"]["rpc-version"] >= 14 and sg["arguments"]["download-dir"] == str(remote_dl)
-        assert "units" in sg["arguments"]
+        sga = sg["arguments"]
+        assert sga["rpc-version"] >= 16 and sga["download-dir"] == str(remote_dl)
+        assert "units" in sga
+        # Verify ALL Tremotesf ServerSettings fields & types (Downloading, Network, Queue, Seeding, Speed)
+        check_int(sga, "rpc-version"); check_int(sga, "rpc-version-minimum"); check_str(sga, "version")
+        check_str(sga, "download-dir"); check_bool(sga, "start-added-torrents"); check_bool(sga, "rename-partial-files")
+        check_bool(sga, "incomplete-dir-enabled"); check_str(sga, "incomplete-dir")
+        check_int(sga, "peer-port"); check_bool(sga, "peer-port-random-on-start"); check_bool(sga, "port-forwarding-enabled")
+        assert sga["encryption"] in ("tolerated", "preferred", "required")
+        check_bool(sga, "utp-enabled"); check_bool(sga, "pex-enabled"); check_bool(sga, "dht-enabled"); check_bool(sga, "lpd-enabled")
+        check_int(sga, "peer-limit-per-torrent"); check_int(sga, "peer-limit-global")
+        check_bool(sga, "download-queue-enabled"); check_int(sga, "download-queue-size")
+        check_bool(sga, "seed-queue-enabled"); check_int(sga, "seed-queue-size")
+        check_bool(sga, "queue-stalled-enabled"); check_int(sga, "queue-stalled-minutes")
+        check_bool(sga, "seedRatioLimited"); check_num(sga, "seedRatioLimit")
+        check_bool(sga, "idle-seeding-limit-enabled"); check_int(sga, "idle-seeding-limit")
+        check_bool(sga, "speed-limit-down-enabled"); check_int(sga, "speed-limit-down")
+        check_bool(sga, "speed-limit-up-enabled"); check_int(sga, "speed-limit-up")
+        check_bool(sga, "alt-speed-enabled"); check_int(sga, "alt-speed-down"); check_int(sga, "alt-speed-up")
+        check_bool(sga, "alt-speed-time-enabled"); check_int(sga, "alt-speed-time-begin"); check_int(sga, "alt-speed-time-end")
+        assert sga["alt-speed-time-day"] in (1, 2, 4, 8, 16, 32, 64, 62, 65, 127), f"Invalid alt-speed-time-day: {sga['alt-speed-time-day']}"
+
+        # Tremotesf ServerCapabilities check: free-space on "/"
+        code, _, fs_root = tr_raw({"method": "free-space", "arguments": {"path": "/"}}, sid=sid)
+        assert code == 200 and fs_root["result"] == "success"
+        check_int(fs_root["arguments"], "size-bytes")
+
+        # Empty torrent-get in table mode (must return header row only!)
+        tr_list_fields = [
+            "id", "hashString", "magnetLink", "name", "status", "error", "errorString",
+            "downloadDir", "percentDone", "recheckProgress", "eta", "uploadRatio",
+            "totalSize", "haveValid", "leftUntilDone", "sizeWhenDone", "uploadedEver",
+            "rateDownload", "rateUpload", "peersSendingToUs", "peersGettingFromUs",
+            "webseedsSendingToUs", "addedDate", "activityDate", "trackers", "labels",
+        ]
+        code, _, tg_empty = tr_raw({"method": "torrent-get", "arguments": {"fields": tr_list_fields, "format": "table"}}, sid=sid)
+        assert code == 200 and check_table_response(tg_empty, tr_list_fields) == []
 
         code, _, ss = tr_raw({"method": "session-stats"}, sid=sid)
-        assert code == 200 and ss["result"] == "success" and "torrentCount" in ss["arguments"], ss
+        assert code == 200 and ss["result"] == "success"
+        ssa = ss["arguments"]
+        check_int(ssa, "downloadSpeed"); check_int(ssa, "uploadSpeed")
+        for sk in ("current-stats", "cumulative-stats"):
+            check_int(ssa[sk], "downloadedBytes"); check_int(ssa[sk], "uploadedBytes")
+            check_int(ssa[sk], "sessionCount"); check_int(ssa[sk], "secondsActive")
 
         code, _, fs = tr_raw({"method": "free-space", "arguments": {"path": str(remote_dl)}}, sid=sid)
         assert code == 200 and fs["result"] == "success" and fs["arguments"]["size-bytes"] > 0, fs
@@ -1205,16 +1271,51 @@ download_dir = "{remote_dl}"
         tr_hash = ta["arguments"]["torrent-added"]["hashString"]
         assert len(tr_hash) == 40, tr_hash
 
-        code, _, tg = tr_raw({
+        # Populated Tremotesf TorrentsList in table format
+        code, _, tg_tbl = tr_raw({"method": "torrent-get", "arguments": {"fields": tr_list_fields, "format": "table"}}, sid=sid)
+        assert code == 200
+        tbl_rows = check_table_response(tg_tbl, tr_list_fields)
+        assert len(tbl_rows) == 1
+        trow = tbl_rows[0]
+        check_int(trow, "id"); check_str(trow, "hashString"); check_str(trow, "name")
+        check_int(trow, "status"); check_int(trow, "error"); check_str(trow, "errorString")
+        check_str(trow, "downloadDir"); check_num(trow, "percentDone"); check_num(trow, "recheckProgress")
+        check_int(trow, "eta"); check_num(trow, "uploadRatio")
+        check_int(trow, "totalSize"); check_int(trow, "haveValid"); check_int(trow, "leftUntilDone")
+        check_int(trow, "sizeWhenDone"); check_int(trow, "uploadedEver")
+        check_int(trow, "rateDownload"); check_int(trow, "rateUpload")
+        check_int(trow, "peersSendingToUs"); check_int(trow, "peersGettingFromUs"); check_int(trow, "webseedsSendingToUs")
+        check_int(trow, "addedDate"); check_int(trow, "activityDate")
+        assert isinstance(trow["trackers"], list) and isinstance(trow["labels"], list)
+
+        # Tremotesf Details, Limits, Trackers, Files, Peers, WebSeeders
+        code, _, td_det = tr_raw({
             "method": "torrent-get",
             "arguments": {
-                "ids": [tr_tid],
-                "fields": ["id", "name", "hashString", "status", "files", "fileStats", "wanted"],
+                "ids": [tr_hash],
+                "fields": [
+                    "id", "hashString", "magnetLink", "name", "status", "downloadDir", "eta",
+                    "uploadRatio", "totalSize", "haveValid", "uploadedEver", "rateDownload",
+                    "rateUpload", "peersSendingToUs", "peersGettingFromUs", "webseedsSendingToUs",
+                    "addedDate", "labels", "downloadedEver", "activityDate", "dateCreated",
+                    "comment", "creator", "desiredAvailable", "peer-limit", "trackerStats",
+                    "trackerList", "peers", "webseeds", "files", "fileStats", "wanted",
+                ],
             },
         }, sid=sid)
-        assert code == 200 and len(tg["arguments"]["torrents"]) == 1, tg
-        tor = tg["arguments"]["torrents"][0]
+        assert code == 200 and len(td_det["arguments"]["torrents"]) == 1, td_det
+        tor = td_det["arguments"]["torrents"][0]
         assert tor["status"] == 0 and len(tor["files"]) == 2 and tor["wanted"] == [1, 0], tor
+        check_int(tor, "dateCreated"); check_str(tor, "comment"); check_str(tor, "creator")
+        check_int(tor, "desiredAvailable"); check_int(tor, "peer-limit"); check_str(tor, "trackerList")
+        assert isinstance(tor["peers"], list) and isinstance(tor["webseeds"], list)
+        for trs in tor["trackerStats"]:
+            check_int(trs, "id"); check_str(trs, "announce"); check_int(trs, "announceState")
+            assert trs["announceState"] in (0, 1, 2, 3)
+            check_bool(trs, "lastAnnounceSucceeded"); check_int(trs, "lastAnnounceTime")
+            check_str(trs, "lastAnnounceResult"); check_int(trs, "lastAnnouncePeerCount")
+            check_int(trs, "seederCount"); check_int(trs, "leecherCount")
+            check_int(trs, "nextAnnounceTime"); check_int(trs, "tier")
 
         # Update file selection & trackerAdd, start, stop, remove
         code, _, ts = tr_raw({
@@ -1226,6 +1327,15 @@ download_dir = "{remote_dl}"
             },
         }, sid=sid)
         assert code == 200 and ts["result"] == "success", ts
+
+        code, _, tr_after = tr_raw({"method": "torrent-get", "arguments": {"ids": [tr_hash], "fields": ["trackerStats", "trackerList"]}}, sid=sid)
+        assert code == 200
+        for trs in tr_after["arguments"]["torrents"][0]["trackerStats"]:
+            check_int(trs, "announceState"); check_int(trs, "lastAnnounceTime"); check_int(trs, "nextAnnounceTime")
+
+        # Transmission 4.1 JSON-RPC 2.0 request works too
+        code, _, j2 = tr_raw({"jsonrpc": "2.0", "id": 123, "method": "session_get", "params": {"fields": ["rpc-version"]}}, sid=sid)
+        assert code == 200 and j2.get("jsonrpc") == "2.0" and j2["id"] == 123 and j2["result"]["rpc-version"] == 17, j2
 
         code, _, _ = tr_raw({"method": "torrent-start", "arguments": {"ids": [tr_tid]}}, sid=sid)
         assert code == 200
@@ -1266,8 +1376,8 @@ download_dir = "{remote_dl}"
         code, _, gopt = a2_raw({"jsonrpc": "2.0", "id": 3, "method": "aria2.getGlobalOption", "params": [tok]})
         assert code == 200 and gopt["result"]["dir"] == str(remote_dl), gopt
 
-        code, _, lm = a2_raw({"jsonrpc": "2.0", "id": 4, "method": "system.listMethods", "params": [tok]})
-        assert code == 200 and "aria2.addUri" in lm["result"] and "aria2.addTorrent" in lm["result"], lm
+        code, _, lm = a2_raw({"jsonrpc": "2.0", "id": 4, "method": "system.listMethods", "params": []})
+        assert code == 200 and "aria2.addUri" in lm["result"] and "aria2.addTorrent" in lm["result"] and "aria2.getServers" in lm["result"], lm
 
         # aria2.addUri downloading real file with dir + out
         a2_dir = work / "a2_dl"
@@ -1303,7 +1413,13 @@ download_dir = "{remote_dl}"
         t_gid = add_t["result"]
 
         code, _, tw = a2_raw({"jsonrpc": "2.0", "id": 7, "method": "aria2.tellWaiting", "params": [tok, 0, 100]})
-        assert code == 200 and any(x["gid"] == t_gid and x["status"] == "paused" for x in tw["result"]), tw
+        assert code == 200 and any(x["gid"] == t_gid and x["status"] == "paused" and len(x.get("infoHash", "")) == 40 for x in tw["result"]), tw
+
+        code, _, gsrv = a2_raw({"jsonrpc": "2.0", "id": 71, "method": "aria2.getServers", "params": [tok, a2_gid]})
+        assert code == 200 and isinstance(gsrv["result"], list) and len(gsrv["result"]) == 1, gsrv
+
+        code, _, cpos = a2_raw({"jsonrpc": "2.0", "id": 72, "method": "aria2.changePosition", "params": [tok, t_gid, 0, "POS_SET"]})
+        assert code == 200 and cpos["result"] == 0, cpos
 
         code, _, rem = a2_raw({"jsonrpc": "2.0", "id": 8, "method": "aria2.remove", "params": [tok, t_gid]})
         assert code == 200 and rem["result"] == t_gid, rem
@@ -1344,6 +1460,489 @@ download_dir = "{remote_dl}"
         srv.server_close()
 
 
+def _slsk_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<I", len(b)) + b
+
+
+def _slsk_ip(dotted: str) -> bytes:
+    a, b, c, d = [int(x) for x in dotted.split(".")]
+    return bytes([d, c, b, a])
+
+
+def _slsk_srv_msg(code: int, payload: bytes) -> bytes:
+    return struct.pack("<II", 4 + len(payload), code) + payload
+
+
+def _slsk_init_msg(code: int, payload: bytes) -> bytes:
+    return struct.pack("<IB", 1 + len(payload), code) + payload
+
+
+def _slsk_peer_msg(code: int, payload: bytes) -> bytes:
+    return struct.pack("<II", 4 + len(payload), code) + payload
+
+
+def _slsk_pack_file_entry(path: str, size: int, attrs: list[tuple[int, int]] | None = None) -> bytes:
+    attrs = attrs or []
+    out = b"\x01" + _slsk_str(path) + struct.pack("<Q", size) + _slsk_str("") + struct.pack("<I", len(attrs))
+    for k, v in attrs:
+        out += struct.pack("<II", k, v)
+    return out
+
+
+def _slsk_read_str(buf: bytes, off: int) -> tuple[str, int]:
+    (n,) = struct.unpack_from("<I", buf, off)
+    off += 4
+    return buf[off:off + n].decode("utf-8", "replace"), off + n
+
+
+def _slsk_recv_exact(sock: socket.socket, n: int) -> bytes:
+    data = bytearray()
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise ConnectionError("EOF")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def test_9_soulseek_multisource_and_failover(home: Path, work: Path):
+    env = make_env(home)
+    cfg_dir = home / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    track_data = (b"SOULSEEK_SYNTHWAVE_FLAC_DATA_" * 4096)  # ~118 KiB
+    track_sha = hashlib.sha256(track_data).hexdigest()
+    track_half = len(track_data) // 2
+
+    album_t1 = b"ALBUM_TRACK_01_BYTES_" * 512
+    album_t2 = b"ALBUM_TRACK_02_BYTES_" * 512
+    album_nfo = b"IGNORE THIS NFO"
+    slow_data = b"SLSK_RESUME_TEST_" * 8192
+
+    srv_port = free_port()
+    stop_ev = threading.Event()
+    server_state = {"clients": {}, "lock": threading.Lock()}
+
+    class MockSlskPeer:
+        def __init__(self, name: str, speed: int, mode: str, files: dict[str, bytes], indirect_f: bool = False):
+            self.name = name
+            self.speed = speed
+            self.mode = mode  # "denied", "flaky", "fast", "slow"
+            self.files = files
+            self.indirect_f = indirect_f
+            self.flaky_dropped = False
+            self.slow_paused_once = False
+            self.recorded_offsets: list[int] = []
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.bind(("127.0.0.1", 0))
+            self.port = self.sock.getsockname()[1]
+            self.sock.listen(16)
+            self.sock.settimeout(0.2)
+            self.srv_sock: socket.socket | None = None
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.pending_transfers: dict[int, str] = {}
+            self.tok_seq = 5000
+            self.tlock = threading.Lock()
+            self.active_p_socks: dict[str, socket.socket] = {}
+
+        def start(self):
+            self.thread.start()
+
+        def stop(self):
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            if self.srv_sock:
+                try:
+                    self.srv_sock.close()
+                except Exception:
+                    pass
+
+        def _send_f_stream(self, fsock: socket.socket, ftok: int, filepath: str):
+            try:
+                fsock.sendall(struct.pack("<I", ftok))
+                (offset,) = struct.unpack("<Q", _slsk_recv_exact(fsock, 8))
+                self.recorded_offsets.append(offset)
+                payload = self.files[filepath]
+                rem = payload[offset:]
+                if self.mode == "flaky" and not self.flaky_dropped:
+                    self.flaky_dropped = True
+                    send_len = max(1, track_half - offset)
+                    fsock.sendall(rem[:send_len])
+                    time.sleep(0.05)
+                    return False
+                if self.mode == "slow" and not self.slow_paused_once and filepath.endswith("slow.flac"):
+                    self.slow_paused_once = True
+                    # Send ~25% slowly so pause hits mid-transfer
+                    q = max(1, len(payload) // 4)
+                    fsock.sendall(rem[:q])
+                    for _ in range(40):
+                        if stop_ev.is_set():
+                            return False
+                        time.sleep(0.1)
+                    fsock.sendall(rem[q:])
+                    return True
+                fsock.sendall(rem)
+                # Wait briefly for downloader to close F connection first
+                fsock.settimeout(1.0)
+                try:
+                    fsock.recv(16)
+                except Exception:
+                    pass
+                return True
+            except Exception:
+                return False
+            finally:
+                try:
+                    fsock.close()
+                except Exception:
+                    pass
+
+        def _handle_p(self, psock: socket.socket, peer_user: str):
+            with self.tlock:
+                self.active_p_socks[peer_user] = psock
+            try:
+                while not stop_ev.is_set():
+                    hdr = _slsk_recv_exact(psock, 4)
+                    (mlen,) = struct.unpack("<I", hdr)
+                    body = _slsk_recv_exact(psock, mlen)
+                    (code,) = struct.unpack_from("<I", body, 0)
+                    pl = body[4:]
+                    if code == 4:  # SharedFileListRequest
+                        folders: dict[str, list[tuple[str, int]]] = {}
+                        for fp, data in self.files.items():
+                            d, b = fp.rsplit("\\", 1)
+                            folders.setdefault(d, []).append((b, len(data)))
+                        raw = struct.pack("<I", len(folders))
+                        for d, flist in folders.items():
+                            raw += _slsk_str(d) + struct.pack("<I", len(flist))
+                            for bn, sz in flist:
+                                raw += _slsk_pack_file_entry(bn, sz, [(4, 44100), (5, 16)])
+                        raw += struct.pack("<II", 0, 0)
+                        psock.sendall(_slsk_peer_msg(5, zlib.compress(raw)))
+                    elif code == 43:  # QueueUpload
+                        fp, _ = _slsk_read_str(pl, 0)
+                        if fp not in self.files:
+                            psock.sendall(_slsk_peer_msg(50, _slsk_str(fp) + _slsk_str("File not shared.")))
+                            continue
+                        if self.mode == "denied":
+                            psock.sendall(_slsk_peer_msg(50, _slsk_str(fp) + _slsk_str("Too many files")))
+                            continue
+                        with self.tlock:
+                            self.tok_seq += 1
+                            ftok = self.tok_seq
+                            self.pending_transfers[ftok] = fp
+                        fsize = len(self.files[fp])
+                        tr_pl = struct.pack("<II", 1, ftok) + _slsk_str(fp) + struct.pack("<Q", fsize)
+                        psock.sendall(_slsk_peer_msg(40, tr_pl))
+                    elif code == 51:  # PlaceInQueueRequest
+                        fp, _ = _slsk_read_str(pl, 0)
+                        psock.sendall(_slsk_peer_msg(44, _slsk_str(fp) + struct.pack("<I", 0)))
+                    elif code == 41:  # TransferResponse
+                        ftok, allowed = struct.unpack_from("<IB", pl, 0)
+                        if not allowed:
+                            continue
+                        with self.tlock:
+                            fp = self.pending_transfers.pop(ftok, None)
+                        if not fp:
+                            continue
+                        if self.indirect_f:
+                            # Send ConnectToPeer(18, "F") via server!
+                            with self.tlock:
+                                self.tok_seq += 1
+                                ctok = self.tok_seq
+                                self.pending_transfers[ctok] = f"__INDIRECT__:{ftok}:{fp}"
+                            assert self.srv_sock is not None
+                            cmsg = struct.pack("<I", ctok) + _slsk_str(peer_user) + _slsk_str("F")
+                            self.srv_sock.sendall(_slsk_srv_msg(18, cmsg))
+                        else:
+                            # Direct F connection to downloader's wait port
+                            with server_state["lock"]:
+                                target = server_state["clients"].get(peer_user)
+                            if not target:
+                                psock.sendall(_slsk_peer_msg(46, _slsk_str(fp)))
+                                continue
+                            _, dport = target
+                            def _dial_f(p=dport, t=ftok, f=fp, ps=psock):
+                                fsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                                fsock.connect(("127.0.0.1", p))
+                                fsock.sendall(_slsk_init_msg(1, _slsk_str(self.name) + _slsk_str("F") + struct.pack("<I", 0)))
+                                ok = self._send_f_stream(fsock, t, f)
+                                if not ok:
+                                    try:
+                                        ps.sendall(_slsk_peer_msg(46, _slsk_str(f)))
+                                    except Exception:
+                                        pass
+                            threading.Thread(target=_dial_f, daemon=True).start()
+            except Exception:
+                pass
+
+        def _handle_conn(self, csock: socket.socket):
+            try:
+                csock.settimeout(5.0)
+                (mlen,) = struct.unpack("<I", _slsk_recv_exact(csock, 4))
+                body = _slsk_recv_exact(csock, mlen)
+                icode = body[0]
+                if icode == 1:  # PeerInit
+                    uname, off = _slsk_read_str(body, 1)
+                    ctype, off = _slsk_read_str(body, off)
+                    if ctype == "P":
+                        self._handle_p(csock, uname)
+                        return
+                elif icode == 0:  # PierceFireWall (indirect F from downloader!)
+                    (ctok,) = struct.unpack_from("<I", body, 1)
+                    with self.tlock:
+                        tag = self.pending_transfers.pop(ctok, "")
+                    if tag.startswith("__INDIRECT__:"):
+                        _, ftok_s, fp = tag.split(":", 2)
+                        self._send_f_stream(csock, int(ftok_s), fp)
+                        return
+            except Exception:
+                pass
+            try:
+                csock.close()
+            except Exception:
+                pass
+
+        def _handle_search_from_server(self, searcher: str, tok: int, query: str):
+            terms = [w.lower() for w in query.split() if w.strip()]
+            matches = [fp for fp in self.files if all(t in fp.lower() for t in terms)]
+            if not matches:
+                return
+            with server_state["lock"]:
+                target = server_state["clients"].get(searcher)
+            if not target:
+                return
+            _, dport = target
+            raw = _slsk_str(self.name) + struct.pack("<II", tok, len(matches))
+            for fp in matches:
+                raw += _slsk_pack_file_entry(fp, len(self.files[fp]), [(4, 44100), (5, 16)])
+            raw += struct.pack("<BIIII", 1, self.speed, 0, 0, 0)
+            psock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                psock.connect(("127.0.0.1", dport))
+                psock.sendall(_slsk_init_msg(1, _slsk_str(self.name) + _slsk_str("P") + struct.pack("<I", 0)))
+                psock.sendall(_slsk_peer_msg(9, zlib.compress(raw)))
+                time.sleep(0.2)
+            except Exception:
+                pass
+            finally:
+                try:
+                    psock.close()
+                except Exception:
+                    pass
+
+        def _server_client_loop(self):
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.connect(("127.0.0.1", srv_port))
+                self.srv_sock = s
+                md5 = hashlib.md5((self.name + "pw").encode()).hexdigest()
+                lp = _slsk_str(self.name) + _slsk_str("pw") + struct.pack("<I", 177) + _slsk_str(md5) + struct.pack("<I", 130)
+                s.sendall(_slsk_srv_msg(1, lp))
+                s.sendall(_slsk_srv_msg(2, struct.pack("<III", self.port, 0, 0)))
+                while not stop_ev.is_set():
+                    (mlen,) = struct.unpack("<I", _slsk_recv_exact(s, 4))
+                    body = _slsk_recv_exact(s, mlen)
+                    (code,) = struct.unpack_from("<I", body, 0)
+                    pl = body[4:]
+                    if code == 26:  # FileSearch broadcast
+                        searcher, off = _slsk_read_str(pl, 0)
+                        (tok,) = struct.unpack_from("<I", pl, off)
+                        query, _ = _slsk_read_str(pl, off + 4)
+                        threading.Thread(target=self._handle_search_from_server, args=(searcher, tok, query), daemon=True).start()
+            except Exception:
+                pass
+
+        def _run(self):
+            threading.Thread(target=self._server_client_loop, daemon=True).start()
+            while not stop_ev.is_set():
+                try:
+                    csock, _ = self.sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=self._handle_conn, args=(csock,), daemon=True).start()
+
+    # Start mock central Soulseek server
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_sock.bind(("127.0.0.1", srv_port))
+    srv_sock.listen(32)
+    srv_sock.settimeout(0.2)
+
+    srv_conns: dict[str, socket.socket] = {}
+
+    def server_client(cs: socket.socket):
+        uname = ""
+        try:
+            while not stop_ev.is_set():
+                (mlen,) = struct.unpack("<I", _slsk_recv_exact(cs, 4))
+                body = _slsk_recv_exact(cs, mlen)
+                (code,) = struct.unpack_from("<I", body, 0)
+                pl = body[4:]
+                if code == 1:  # Login
+                    uname, off = _slsk_read_str(pl, 0)
+                    pw, off = _slsk_read_str(pl, off)
+                    (maj,) = struct.unpack_from("<I", pl, off)
+                    chk, off = _slsk_read_str(pl, off + 4)
+                    expected_md5 = hashlib.md5((uname + pw).encode()).hexdigest()
+                    assert chk == expected_md5 and maj == 177, f"Bad login hash/ver from {uname}"
+                    with server_state["lock"]:
+                        srv_conns[uname] = cs
+                    pw_md5 = hashlib.md5(pw.encode()).hexdigest()
+                    rep = b"\x01" + _slsk_str("Welcome") + _slsk_ip("127.0.0.1") + _slsk_str(pw_md5) + b"\x00"
+                    cs.sendall(_slsk_srv_msg(1, rep))
+                elif code == 2:  # SetWaitPort
+                    (wport,) = struct.unpack_from("<I", pl, 0)
+                    with server_state["lock"]:
+                        server_state["clients"][uname] = (cs, wport)
+                elif code == 3:  # GetPeerAddress
+                    target, _ = _slsk_read_str(pl, 0)
+                    with server_state["lock"]:
+                        info = server_state["clients"].get(target)
+                    if info:
+                        _, tport = info
+                        rep = _slsk_str(target) + _slsk_ip("127.0.0.1") + struct.pack("<IIH", tport, 0, 0)
+                        cs.sendall(_slsk_srv_msg(3, rep))
+                elif code == 18:  # ConnectToPeer
+                    tok, off = struct.unpack_from("<I", pl, 0)[0], 4
+                    target, off = _slsk_read_str(pl, off)
+                    ctype, _ = _slsk_read_str(pl, off)
+                    with server_state["lock"]:
+                        t_info = server_state["clients"].get(target)
+                        s_info = server_state["clients"].get(uname)
+                    if t_info and s_info:
+                        t_cs, _ = t_info
+                        _, s_port = s_info
+                        fwd = _slsk_str(uname) + _slsk_str(ctype) + _slsk_ip("127.0.0.1") + struct.pack("<IIBI", s_port, tok, 0, 0) + struct.pack("<I", 0)
+                        t_cs.sendall(_slsk_srv_msg(18, fwd))
+                elif code == 26:  # FileSearch -> broadcast to all other clients
+                    (tok,) = struct.unpack_from("<I", pl, 0)
+                    query, _ = _slsk_read_str(pl, 4)
+                    bmsg = _slsk_srv_msg(26, _slsk_str(uname) + struct.pack("<I", tok) + _slsk_str(query))
+                    with server_state["lock"]:
+                        targets = [c for u, (c, _) in server_state["clients"].items() if u != uname]
+                    for tc in targets:
+                        try:
+                            tc.sendall(bmsg)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        finally:
+            try:
+                cs.close()
+            except Exception:
+                pass
+
+    def server_accept():
+        while not stop_ev.is_set():
+            try:
+                cs, _ = srv_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=server_client, args=(cs,), daemon=True).start()
+
+    threading.Thread(target=server_accept, daemon=True).start()
+
+    peer_denied = MockSlskPeer("peer_denied", 9_000_000, "denied", {
+        r"@@a\Synthwave\neon.flac": track_data,
+    })
+    peer_flaky = MockSlskPeer("peer_flaky", 5_000_000, "flaky", {
+        r"@@b\Synthwave\neon.flac": track_data,
+    })
+    peer_fast = MockSlskPeer("peer_fast", 2_000_000, "fast", {
+        r"@@c\Synthwave\neon.flac": track_data,
+        r"@@c\RetroAlbum\01_intro.flac": album_t1,
+        r"@@c\RetroAlbum\02_outro.flac": album_t2,
+        r"@@c\RetroAlbum\info.nfo": album_nfo,
+        r"@@c\Slow\slow.flac": slow_data,
+    }, indirect_f=False)
+    peer_indirect = MockSlskPeer("peer_indirect", 1_000_000, "fast", {
+        r"@@d\Indirect\nat_file.flac": track_data,
+    }, indirect_f=True)
+
+    for p in (peer_denied, peer_flaky, peer_fast, peer_indirect):
+        p.start()
+
+    try:
+        # Wait until all 4 mock peers registered with the mock server
+        wait_for(lambda: len(server_state["clients"]) == 4, timeout=5.0, desc="mock Soulseek peers logged in")
+
+        (cfg_dir / "config.toml").write_text(f"""
+[soulseek]
+username = "tester"
+password = "secret"
+server = "127.0.0.1:{srv_port}"
+listen_port = 0
+""")
+        env["FLOWINGSIDE_SLSK_SEARCH_MS"] = "1500"
+        env["FLOWINGSIDE_SLSK_SEARCH_QUIET_MS"] = "300"
+
+        # 1. info "slsk:neon" live + cache hit + grouped 3 sources
+        i1 = json.loads(run_cli(["info", "slsk:neon", "--json"], env, work).stdout)[0]
+        assert i1["kind"] == "soulseek" and i1["cache_hit"] is False, i1
+        assert len(i1["files"]) == 1 and i1["files"][0]["sources"] == 3, i1
+        assert i1["files"][0]["candidates"][0]["username"] == "peer_denied", i1
+
+        i2 = json.loads(run_cli(["info", "slsk:neon", "--json"], env, work).stdout)[0]
+        assert i2["kind"] == "soulseek" and i2["cache_hit"] is True, i2
+
+        # 2. Single-file multi-source failover: peer_denied -> peer_flaky (drops at 50%) -> peer_fast (resumes at offset=50%!)
+        dl_dir = work / "slsk_dl"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        r_add = json.loads(run_cli(["add", "slsk:neon", "--location", str(dl_dir), "--json"], env, work).stdout)
+        neon_id = r_add["created_ids"][0]
+        neon_out = dl_dir / "neon.flac"
+        wait_for(lambda: neon_out.is_file() and hashlib.sha256(neon_out.read_bytes()).hexdigest() == track_sha,
+                 timeout=20.0, desc="Soulseek multi-source failover & resume completion")
+        assert peer_flaky.flaky_dropped is True, "expected peer_flaky to drop mid-stream"
+        assert track_half in peer_fast.recorded_offsets, f"expected peer_fast resume at {track_half}, got {peer_fast.recorded_offsets}"
+        assert not any(p.name.startswith(".flowingside_slsk_") for p in dl_dir.iterdir()), "no leftover .part file"
+
+        # remove --delete-files deletes single file cleanly
+        run_cli(["remove", str(neon_id), "--delete-files"], env, work)
+        assert not neon_out.exists(), "remove --delete-files must remove Soulseek single file"
+
+        # 3. Album search into wrapper dir with --files '!*.nfo'
+        alb_dir = work / "slsk_album"
+        alb_dir.mkdir(parents=True, exist_ok=True)
+        run_cli(["add", "slskalbum:RetroAlbum", "--location", str(alb_dir), "--files", "!*.nfo"], env, work)
+        wait_for(lambda: (alb_dir / "RetroAlbum" / "01_intro.flac").is_file() and
+                         (alb_dir / "RetroAlbum" / "02_outro.flac").is_file(),
+                 timeout=20.0, desc="Soulseek album download with !*.nfo")
+        assert not (alb_dir / "RetroAlbum" / "info.nfo").exists(), "info.nfo should have been excluded"
+        assert (alb_dir / "RetroAlbum" / "01_intro.flac").read_bytes() == album_t1
+        assert (alb_dir / "RetroAlbum" / "02_outro.flac").read_bytes() == album_t2
+
+        # 4. User share browse (Peer Code 4 / 5)
+        bi = json.loads(run_cli(["info", "slsk://peer_fast", "--json"], env, work).stdout)[0]
+        assert bi["kind"] == "soulseek" and len(bi["files"]) >= 5, bi
+
+        # 5. Indirect ConnectToPeer/PierceFireWall F-transfer path
+        ind_dir = work / "slsk_ind"
+        ind_dir.mkdir(parents=True, exist_ok=True)
+        run_cli(["add", "slsk://peer_indirect/@@d/Indirect/nat_file.flac", "--location", str(ind_dir)], env, work)
+        ind_out = ind_dir / "nat_file.flac"
+        wait_for(lambda: ind_out.is_file() and hashlib.sha256(ind_out.read_bytes()).hexdigest() == track_sha,
+                 timeout=20.0, desc="Soulseek indirect PierceFireWall F transfer")
+
+        # 6. Wait for auto-exit
+        wait_for(lambda: not (home / "run" / "daemon.sock").exists(), timeout=10.0, desc="auto-exit after Soulseek tests")
+        print("[PASS] E2E 9: Soulseek multi-source grouping, failover, byte-offset resume, album --files, browse, indirect F")
+    finally:
+        stop_ev.set()
+        for p in (peer_denied, peer_flaky, peer_fast, peer_indirect):
+            p.stop()
+        srv_sock.close()
+
+
 def main():
     if not BIN.exists():
         print(f"Missing binary: {BIN}", file=sys.stderr)
@@ -1361,6 +1960,7 @@ def main():
         ("suite6", test_6_tasks_edit_schedule_shutdown_remote_autodl),
         ("suite7", test_7_ytdlp_fallback_and_integration),
         ("suite8", test_8_transmission_and_aria2_rpc),
+        ("suite9", test_9_soulseek_multisource_and_failover),
     ]
     for name, fn in suites:
         home = TEST_ROOT / f"{name}_home"

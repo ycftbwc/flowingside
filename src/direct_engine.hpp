@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace fs_app {
 
@@ -36,6 +37,14 @@ public:
                       std::string* out_etag = nullptr, std::string* out_last_mod = nullptr,
                       long* out_status = nullptr, const std::string& if_none_match = "",
                       const std::string& if_modified_since = "", std::string* err = nullptr);
+
+    // Fetch multiple small documents concurrently sharing DNS/TLS/H2 connections
+    std::vector<bool> fetch_memory_batch(const std::vector<std::string>& urls,
+                                         std::vector<std::string>& out_bodies,
+                                         std::string* first_err = nullptr);
+
+    // Apply shared CURLSH*, timeouts, TCP options, H2/H3, and User-Agent to a CURL* handle
+    void configure_easy(void* curl_easy, const std::string& url, bool allow_compression = true) const;
 
 private:
     struct Impl;

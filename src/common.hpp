@@ -56,6 +56,7 @@ bool ends_with_icase(std::string_view s, std::string_view suffix);
 std::string url_decode(std::string_view s);
 std::string url_encode_path(std::string_view s);
 std::string base64_decode(std::string_view s);
+std::string md5_hex(std::string_view data);
 std::string sha256_hex(std::string_view data);
 std::string resolve_relative_url(std::string_view base_url, std::string_view ref);
 std::string extract_url_host(std::string_view url);
@@ -69,12 +70,22 @@ enum class SourceKind {
     Sftp,
     Stream,     // .m3u8 / .mpd
     YtDlp,      // media platforms, ytdlp: prefix, search queries, rtmp/rtsp/mms
+    Soulseek,   // slsk://, slsk:, slsksearch:, slskalbum:
     DirectUrl,  // http / https / ftp / ftps
 };
 std::string strip_ytdlp_prefix(std::string_view source);
 bool is_ytdlp_search_source(std::string_view source);
 bool is_known_ytdlp_host(std::string_view host);
 SourceKind classify_source(std::string_view source);
+
+// POSIX socket & file helpers (Linux + BSD portable)
+void set_cloexec(int fd);
+void set_nonblock(int fd);
+void set_nonblock_cloexec(int fd);
+void tune_tcp_socket(int fd, int rcvbuf_bytes = 0, int sndbuf_bytes = 0);
+ssize_t safe_send(int fd, const void* data, size_t len);
+bool preallocate_file(int fd, uint64_t size, bool keep_size = false);
+bool parse_http_header_line(std::string_view line, std::string& out_key_lower, std::string& out_val);
 
 // Simple thread-safe logger
 enum class LogLevel { Debug, Info, Warn, Error };

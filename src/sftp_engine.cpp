@@ -11,10 +11,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -133,10 +135,13 @@ struct SftpConn {
 bool open_sftp_conn(const SftpUrl& u, SftpConn& c, std::string& err) {
     c.sock = connect_tcp(u.host, u.port, c.resolved_ip, err);
     if (c.sock < 0) return false;
+    tune_tcp_socket(c.sock, 2 * 1024 * 1024, 0);
 
     c.session = libssh2_session_init();
     if (!c.session) { err = "libssh2_session_init failed"; return false; }
     libssh2_session_set_blocking(c.session, 1);
+    libssh2_session_set_timeout(c.session, 30000);
+    libssh2_session_flag(c.session, LIBSSH2_FLAG_COMPRESS, 0);
 
     if (libssh2_session_handshake(c.session, c.sock) != 0) {
         char* msg = nullptr;
@@ -227,6 +232,7 @@ Json SftpEngine::probe(const std::string& url, bool force_live) {
             j["filename"] = cached->filename;
             j["resolved_ips"] = cached->resolved_ips;
             j["rtt_ms"] = cached->rtt_ms;
+            j["probed_at"] = cached->probed_at;
             j["cache_hit"] = true;
             return j;
         }
@@ -281,6 +287,7 @@ Json SftpEngine::probe(const std::string& url, bool force_live) {
     j["filename"] = rec.filename;
     j["resolved_ips"] = rec.resolved_ips;
     j["rtt_ms"] = rec.rtt_ms;
+    j["probed_at"] = rec.probed_at;
     j["cache_hit"] = false;
     return j;
 }
@@ -297,7 +304,10 @@ bool SftpEngine::download(const TaskRecord& task,
         return false;
     }
 
-    Json pinfo = probe(task.source, true);
+    Json pinfo = probe(task.source, false);
+    if (pinfo.contains("error") || (now_unix() - pinfo.get("probed_at").as_int(0)) > 60) {
+        pinfo = probe(task.source, true);
+    }
     if (pinfo.contains("error")) {
         err = pinfo.get("error").as_string();
         return false;
@@ -320,34 +330,39 @@ bool SftpEngine::download(const TaskRecord& task,
     struct SegState {
         int idx = 0;
         uint64_t start = 0;
-        uint64_t pos = 0;
-        uint64_t end = 0;
-        bool done = false;
+        std::atomic<uint64_t> pos{0};
+        std::atomic<uint64_t> end{0};
+        std::atomic<bool> done{false};
+
+        SegState(int i, uint64_t s, uint64_t p, uint64_t e, bool d)
+            : idx(i), start(s), pos(p), end(e), done(d) {}
     };
 
     std::mutex seg_mu;
-    std::vector<SegState> segs;
+    std::deque<SegState> segs;
     constexpr int kMaxConns = 8;
+    constexpr uint64_t kMultiThreshold = 512ULL * 1024;
     if (is_resume) {
         for (const auto& s : existing) {
-            segs.push_back({s.seg_idx, s.start_byte, s.pos_byte, s.end_byte, s.status == "done"});
+            segs.emplace_back(s.seg_idx, s.start_byte, s.pos_byte, s.end_byte, s.status == "done");
         }
-    } else if (total_size >= 2ULL * 1024 * 1024) {
-        uint64_t chunk = total_size / kMaxConns;
-        for (int i = 0; i < kMaxConns; ++i) {
+    } else if (total_size >= kMultiThreshold) {
+        int n = std::min<int>(kMaxConns, std::max<int>(1, static_cast<int>(total_size / (256 * 1024))));
+        uint64_t chunk = total_size / static_cast<uint64_t>(n);
+        for (int i = 0; i < n; ++i) {
             uint64_t st = static_cast<uint64_t>(i) * chunk;
-            uint64_t en = (i == kMaxConns - 1) ? (total_size - 1) : (st + chunk - 1);
-            segs.push_back({i, st, st, en, false});
+            uint64_t en = (i == n - 1) ? (total_size - 1) : (st + chunk - 1);
+            segs.emplace_back(i, st, st, en, false);
         }
     } else {
-        segs.push_back({0, 0, 0, total_size > 0 ? total_size - 1 : UINT64_MAX, false});
+        segs.emplace_back(0, 0, 0, total_size > 0 ? total_size - 1 : UINT64_MAX, false);
     }
 
     std::atomic<bool> failed{false};
     std::string fail_msg;
     std::mutex err_mu;
 
-    int num_workers = (total_size >= 2ULL * 1024 * 1024) ? std::min<int>(kMaxConns, static_cast<int>(segs.size())) : 1;
+    int num_workers = (total_size >= kMultiThreshold) ? std::min<int>(kMaxConns, static_cast<int>(segs.size())) : 1;
     std::vector<std::thread> threads;
 
     auto worker_fn = [&](int worker_idx) {
@@ -374,41 +389,43 @@ bool SftpEngine::download(const TaskRecord& task,
         // 480,000 bytes = 16 * 30,000 (aligned to libssh2 MAX_SFTP_READ_SIZE)
         std::vector<char> buf(480000);
         while (!pause_flag.load() && !cancel_flag.load() && !failed.load()) {
-            int seg_id = -1;
+            SegState* seg = nullptr;
             uint64_t cur_pos = 0;
             uint64_t cur_end = 0;
             {
                 std::lock_guard<std::mutex> lk(seg_mu);
-                // Pick first unfinished segment assigned or steal half of largest remaining
-                if (worker_idx < static_cast<int>(segs.size()) && !segs[worker_idx].done &&
-                    segs[worker_idx].pos <= segs[worker_idx].end) {
-                    seg_id = worker_idx;
+                if (worker_idx < static_cast<int>(segs.size()) && !segs[worker_idx].done.load(std::memory_order_relaxed) &&
+                    segs[worker_idx].pos.load(std::memory_order_relaxed) <= segs[worker_idx].end.load(std::memory_order_relaxed)) {
+                    seg = &segs[worker_idx];
                 } else {
-                    int best = -1;
+                    SegState* best = nullptr;
                     uint64_t best_rem = 0;
-                    for (int i = 0; i < static_cast<int>(segs.size()); ++i) {
-                        if (!segs[i].done && segs[i].end >= segs[i].pos) {
-                            uint64_t rem = segs[i].end - segs[i].pos + 1;
+                    for (auto& s : segs) {
+                        uint64_t sp = s.pos.load(std::memory_order_relaxed);
+                        uint64_t se = s.end.load(std::memory_order_relaxed);
+                        if (!s.done.load(std::memory_order_relaxed) && se >= sp) {
+                            uint64_t rem = se - sp + 1;
                             if (rem > best_rem) {
                                 best_rem = rem;
-                                best = i;
+                                best = &s;
                             }
                         }
                     }
-                    if (best >= 0 && best_rem >= 512 * 1024) {
-                        uint64_t mid = segs[best].pos + best_rem / 2;
-                        uint64_t old_end = segs[best].end;
-                        segs[best].end = mid;
+                    if (best && best_rem >= 512 * 1024) {
+                        uint64_t bp = best->pos.load(std::memory_order_relaxed);
+                        uint64_t old_end = best->end.load(std::memory_order_relaxed);
+                        uint64_t mid = bp + best_rem / 2;
+                        best->end.store(mid, std::memory_order_release);
                         int new_idx = static_cast<int>(segs.size());
-                        segs.push_back({new_idx, mid + 1, mid + 1, old_end, false});
-                        seg_id = new_idx;
-                    } else if (best >= 0 && segs[best].pos == segs[best].start) {
-                        seg_id = best;
+                        segs.emplace_back(new_idx, mid + 1, mid + 1, old_end, false);
+                        seg = &segs.back();
+                    } else if (best && best->pos.load(std::memory_order_relaxed) == best->start) {
+                        seg = best;
                     }
                 }
-                if (seg_id < 0) break;
-                cur_pos = segs[seg_id].pos;
-                cur_end = segs[seg_id].end;
+                if (!seg) break;
+                cur_pos = seg->pos.load(std::memory_order_relaxed);
+                cur_end = seg->end.load(std::memory_order_relaxed);
             }
 
             libssh2_sftp_seek64(fh, cur_pos);
@@ -417,8 +434,7 @@ bool SftpEngine::download(const TaskRecord& task,
                 if (limit == 0) break;
                 ssize_t n = libssh2_sftp_read(fh, buf.data(), static_cast<size_t>(limit));
                 if (n == 0) {
-                    std::lock_guard<std::mutex> lk(seg_mu);
-                    segs[seg_id].done = true;
+                    seg->done.store(true, std::memory_order_release);
                     break;
                 }
                 if (n < 0) {
@@ -435,11 +451,10 @@ bool SftpEngine::download(const TaskRecord& task,
                     break;
                 }
                 cur_pos += static_cast<uint64_t>(n);
-                std::lock_guard<std::mutex> lk(seg_mu);
-                segs[seg_id].pos = cur_pos;
-                cur_end = segs[seg_id].end;  // May have been shrunk by a thief
+                seg->pos.store(cur_pos, std::memory_order_release);
+                cur_end = seg->end.load(std::memory_order_acquire);
                 if (cur_end != UINT64_MAX && cur_pos > cur_end) {
-                    segs[seg_id].done = true;
+                    seg->done.store(true, std::memory_order_release);
                     break;
                 }
             }
@@ -452,15 +467,19 @@ bool SftpEngine::download(const TaskRecord& task,
     }
 
     auto last_report = std::chrono::steady_clock::now();
+    auto last_ckpt = last_report;
     uint64_t last_bytes = 0;
+    uint64_t last_ckpt_bytes = 0;
     while (true) {
         bool any_alive = false;
         uint64_t dl = 0;
         {
             std::lock_guard<std::mutex> lk(seg_mu);
             for (const auto& s : segs) {
-                dl += (s.pos > s.start) ? (s.pos - s.start) : 0;
-                if (!s.done && s.pos <= s.end) any_alive = true;
+                uint64_t sp = s.pos.load(std::memory_order_relaxed);
+                uint64_t se = s.end.load(std::memory_order_relaxed);
+                dl += (sp > s.start) ? (sp - s.start) : 0;
+                if (!s.done.load(std::memory_order_relaxed) && sp <= se) any_alive = true;
             }
         }
         auto now = std::chrono::steady_clock::now();
@@ -480,13 +499,24 @@ bool SftpEngine::download(const TaskRecord& task,
                 dp.final_filename = fname;
                 on_progress(dp);
             }
-            // Checkpoint segments
-            std::vector<SegmentRecord> recs;
-            std::lock_guard<std::mutex> lk(seg_mu);
-            for (const auto& s : segs) {
-                recs.push_back({task.id, s.idx, task.source, s.start, s.pos, s.end, s.done ? "done" : "active", 0});
+        }
+        if (std::chrono::duration<double>(now - last_ckpt).count() >= 2.0) {
+            if (dl != last_ckpt_bytes) {
+                std::vector<SegmentRecord> recs;
+                {
+                    std::lock_guard<std::mutex> lk(seg_mu);
+                    recs.reserve(segs.size());
+                    for (const auto& s : segs) {
+                        recs.push_back({task.id, s.idx, task.source, s.start,
+                                        s.pos.load(std::memory_order_relaxed),
+                                        s.end.load(std::memory_order_relaxed),
+                                        s.done.load(std::memory_order_relaxed) ? "done" : "active", 0});
+                    }
+                }
+                db_.replace_segments(task.id, recs);
+                last_ckpt_bytes = dl;
             }
-            db_.replace_segments(task.id, recs);
+            last_ckpt = now;
         }
         if (!any_alive || pause_flag.load() || cancel_flag.load() || failed.load()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -510,8 +540,12 @@ bool SftpEngine::download(const TaskRecord& task,
     if (pause_flag.load() || cancel_flag.load()) {
         std::vector<SegmentRecord> recs;
         std::lock_guard<std::mutex> lk(seg_mu);
+        recs.reserve(segs.size());
         for (const auto& s : segs) {
-            recs.push_back({task.id, s.idx, task.source, s.start, s.pos, s.end, s.done ? "done" : "active", 0});
+            recs.push_back({task.id, s.idx, task.source, s.start,
+                            s.pos.load(std::memory_order_relaxed),
+                            s.end.load(std::memory_order_relaxed),
+                            s.done.load(std::memory_order_relaxed) ? "done" : "active", 0});
         }
         db_.replace_segments(task.id, recs);
         return false;
