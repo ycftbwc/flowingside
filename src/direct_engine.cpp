@@ -4,6 +4,9 @@
 #include "version.hpp"
 
 #include <curl/curl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +19,16 @@
 namespace fs_app {
 
 namespace {
+
+int curl_sockopt_cb(void*, curl_socket_t curlfd, curlsocktype) {
+#ifdef TCP_QUICKACK
+    int one = 1;
+    ::setsockopt(curlfd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#else
+    (void)curlfd;
+#endif
+    return CURL_SOCKOPT_OK;
+}
 
 std::string parse_content_disposition_filename(const std::string& cd) {
     // Look for filename*=UTF-8''... first, then filename="..."
@@ -143,7 +156,8 @@ struct DirectEngine::Impl {
         }
     }
 
-    void configure_easy_common(CURL* easy, const std::string& url, bool allow_compression = true) {
+    void configure_easy_common(CURL* easy, const std::string& url,
+                               bool allow_compression = true, bool enable_altsvc = false) {
         curl_easy_setopt(easy, CURLOPT_URL, url.c_str());
         curl_easy_setopt(easy, CURLOPT_SHARE, share);
         curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
@@ -156,6 +170,13 @@ struct DirectEngine::Impl {
         curl_easy_setopt(easy, CURLOPT_DNS_CACHE_TIMEOUT, 300L);
         curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 1L);
         curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
+#ifdef CURLOPT_TCP_KEEPIDLE
+        curl_easy_setopt(easy, CURLOPT_TCP_KEEPIDLE, 30L);
+#endif
+#ifdef CURLOPT_TCP_KEEPINTVL
+        curl_easy_setopt(easy, CURLOPT_TCP_KEEPINTVL, 15L);
+#endif
+        curl_easy_setopt(easy, CURLOPT_SOCKOPTFUNCTION, curl_sockopt_cb);
         curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, allow_compression ? "" : nullptr);
         if (starts_with_icase(url, "https://")) {
@@ -169,17 +190,21 @@ struct DirectEngine::Impl {
             }();
             if (has_h3) {
                 curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
-                curl_easy_setopt(easy, CURLOPT_ALTSVC, altsvc_path.c_str());
-                curl_easy_setopt(easy, CURLOPT_ALTSVC_CTRL,
-                                 static_cast<long>(CURLALTSVC_H1 | CURLALTSVC_H2 | CURLALTSVC_H3));
+                if (enable_altsvc) {
+                    curl_easy_setopt(easy, CURLOPT_ALTSVC, altsvc_path.c_str());
+                    curl_easy_setopt(easy, CURLOPT_ALTSVC_CTRL,
+                                     static_cast<long>(CURLALTSVC_H1 | CURLALTSVC_H2 | CURLALTSVC_H3));
+                }
             } else {
                 curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
-                curl_easy_setopt(easy, CURLOPT_ALTSVC, altsvc_path.c_str());
-                curl_easy_setopt(easy, CURLOPT_ALTSVC_CTRL,
-                                 static_cast<long>(CURLALTSVC_H1 | CURLALTSVC_H2));
+                if (enable_altsvc) {
+                    curl_easy_setopt(easy, CURLOPT_ALTSVC, altsvc_path.c_str());
+                    curl_easy_setopt(easy, CURLOPT_ALTSVC_CTRL,
+                                     static_cast<long>(CURLALTSVC_H1 | CURLALTSVC_H2));
+                }
             }
         } else if (starts_with_icase(url, "http://")) {
-            curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
+            curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
         }
     }
 };
@@ -187,8 +212,9 @@ struct DirectEngine::Impl {
 DirectEngine::DirectEngine(CacheDB& db) : impl_(std::make_unique<Impl>(db)) {}
 DirectEngine::~DirectEngine() = default;
 
-void DirectEngine::configure_easy(void* curl_easy, const std::string& url, bool allow_compression) const {
-    impl_->configure_easy_common(static_cast<CURL*>(curl_easy), url, allow_compression);
+void DirectEngine::configure_easy(void* curl_easy, const std::string& url,
+                                  bool allow_compression, bool enable_altsvc) const {
+    impl_->configure_easy_common(static_cast<CURL*>(curl_easy), url, allow_compression, enable_altsvc);
 }
 
 std::vector<bool> DirectEngine::fetch_memory_batch(const std::vector<std::string>& urls,
@@ -337,7 +363,7 @@ Json DirectEngine::probe(const std::string& url, bool force_live) {
         hdrs = Json::object();
         CURL* easy = curl_easy_init();
         if (!easy) return CURLE_FAILED_INIT;
-        impl_->configure_easy_common(easy, url);
+        impl_->configure_easy_common(easy, url, true, true);
         curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, nullptr);  // accurate Content-Length
         curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, 15000L);
         curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, probe_header_cb);
@@ -543,6 +569,7 @@ bool DirectEngine::download(const TaskRecord& task,
         std::string write_err;
         CURL* easy = nullptr;
         DiskWriter* writer = nullptr;
+        int64_t* loop_now_ms = nullptr;
     };
 
     std::string host = extract_url_host(download_url);
@@ -617,13 +644,15 @@ bool DirectEngine::download(const TaskRecord& task,
         }
         w->pos += to_write;
         w->bytes_rx += to_write;
-        w->last_rx_ms = now_ms();
+        w->last_rx_ms = w->loop_now_ms ? *w->loop_now_ms : now_ms();
         if (w->end != UINT64_MAX && w->pos > w->end && to_write < n) {
             w->stopped_by_boundary = true;
             return 0;
         }
         return n;
     };
+
+    int64_t loop_now = now_ms();
 
     auto attach_worker = [&](SegWorker* w) -> bool {
         if (w->done || (w->end != UINT64_MAX && w->pos > w->end)) {
@@ -634,7 +663,7 @@ bool DirectEngine::download(const TaskRecord& task,
         else curl_easy_reset(w->easy);
         if (!w->easy) return false;
 
-        impl_->configure_easy_common(w->easy, download_url, false);
+        impl_->configure_easy_common(w->easy, download_url, false, false);
         curl_easy_setopt(w->easy, CURLOPT_WRITEFUNCTION, seg_write_cb);
         curl_easy_setopt(w->easy, CURLOPT_WRITEDATA, w);
         curl_easy_setopt(w->easy, CURLOPT_PRIVATE, w);
@@ -642,10 +671,11 @@ bool DirectEngine::download(const TaskRecord& task,
             std::string range = std::to_string(w->pos) + "-" + std::to_string(w->end);
             curl_easy_setopt(w->easy, CURLOPT_RANGE, range.c_str());
         }
+        w->loop_now_ms = &loop_now;
         w->stopped_by_boundary = false;
         w->bytes_rx = 0;
-        w->started_ms = now_ms();
-        w->last_rx_ms = w->started_ms;
+        w->started_ms = loop_now;
+        w->last_rx_ms = loop_now;
         w->active = true;
         curl_multi_add_handle(multi, w->easy);
         return true;
@@ -730,6 +760,7 @@ bool DirectEngine::download(const TaskRecord& task,
 
     int still_running = 0;
     while (!pause_flag.load() && !cancel_flag.load() && !failed) {
+        loop_now = now_ms();
         CURLMcode mc = curl_multi_perform(multi, &still_running);
         if (mc != CURLM_OK) {
             err = curl_multi_strerror(mc);

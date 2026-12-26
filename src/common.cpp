@@ -15,13 +15,13 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -33,6 +33,42 @@ namespace {
 std::mutex g_log_mu;
 std::ofstream g_log_stream;
 LogLevel g_min_level = LogLevel::Info;
+
+inline constexpr char kHexLower[] = "0123456789abcdef";
+inline constexpr char kHexUpper[] = "0123456789ABCDEF";
+
+inline bool ascii_isspace(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+inline unsigned char ascii_tolower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+}
+
+inline bool ascii_isalnum(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+inline int hex_digit_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+struct MdCtxGuard {
+    EVP_MD_CTX* ctx = nullptr;
+    MdCtxGuard() : ctx(EVP_MD_CTX_new()) {}
+    ~MdCtxGuard() {
+        if (ctx) EVP_MD_CTX_free(ctx);
+    }
+};
+
+inline void append_i64(std::string& out, int64_t v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) out.append(buf, static_cast<size_t>(ptr - buf));
+}
 
 std::filesystem::path env_path(const char* name) {
     if (const char* v = std::getenv(name); v && *v) {
@@ -117,31 +153,34 @@ std::string format_duration(int64_t seconds) {
     seconds %= 3600;
     int64_t m = seconds / 60;
     int64_t s = seconds % 60;
-    std::ostringstream oss;
-    if (w > 0) oss << w << "w";
-    if (d > 0) oss << d << "d";
-    if (h > 0) oss << h << "h";
-    if (m > 0 && w == 0) oss << m << "m";
-    if (s > 0 && w == 0 && d == 0 && h == 0) oss << s << "s";
-    std::string out = oss.str();
+    std::string out;
+    out.reserve(24);
+    if (w > 0) { append_i64(out, w); out.push_back('w'); }
+    if (d > 0) { append_i64(out, d); out.push_back('d'); }
+    if (h > 0) { append_i64(out, h); out.push_back('h'); }
+    if (m > 0 && w == 0) { append_i64(out, m); out.push_back('m'); }
+    if (s > 0 && w == 0 && d == 0 && h == 0) { append_i64(out, s); out.push_back('s'); }
     return out.empty() ? "0s" : out;
 }
 
 std::string format_bytes(uint64_t bytes) {
-    static const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    static const char* const units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    if (bytes < 1024) {
+        std::string out;
+        out.reserve(24);
+        append_i64(out, static_cast<int64_t>(bytes));
+        out.append(" B", 2);
+        return out;
+    }
     double val = static_cast<double>(bytes);
     size_t u = 0;
     while (val >= 1024.0 && u < 4) {
         val /= 1024.0;
         ++u;
     }
-    std::ostringstream oss;
-    if (u == 0) {
-        oss << bytes << " B";
-    } else {
-        oss << std::fixed << std::setprecision(val >= 100.0 ? 1 : 2) << val << " " << units[u];
-    }
-    return oss.str();
+    char buf[48];
+    int n = std::snprintf(buf, sizeof(buf), val >= 100.0 ? "%.1f %s" : "%.2f %s", val, units[u]);
+    return n > 0 ? std::string(buf, static_cast<size_t>(n)) : std::string("0 B");
 }
 
 std::string format_speed(double bps) {
@@ -487,23 +526,26 @@ int cpu_count() {
 
 std::string trim(std::string_view s) {
     size_t a = 0;
-    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (a < s.size() && ascii_isspace(static_cast<unsigned char>(s[a]))) ++a;
     size_t b = s.size();
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    while (b > a && ascii_isspace(static_cast<unsigned char>(s[b - 1]))) --b;
     return std::string(s.substr(a, b - a));
 }
 
 std::string to_lower(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string out;
+    out.resize(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        out[i] = static_cast<char>(ascii_tolower(static_cast<unsigned char>(s[i])));
+    }
     return out;
 }
 
 bool starts_with_icase(std::string_view s, std::string_view prefix) {
     if (s.size() < prefix.size()) return false;
     for (size_t i = 0; i < prefix.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(s[i])) !=
-            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+        if (ascii_tolower(static_cast<unsigned char>(s[i])) !=
+            ascii_tolower(static_cast<unsigned char>(prefix[i]))) {
             return false;
         }
     }
@@ -514,8 +556,8 @@ bool ends_with_icase(std::string_view s, std::string_view suffix) {
     if (s.size() < suffix.size()) return false;
     size_t off = s.size() - suffix.size();
     for (size_t i = 0; i < suffix.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(s[off + i])) !=
-            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+        if (ascii_tolower(static_cast<unsigned char>(s[off + i])) !=
+            ascii_tolower(static_cast<unsigned char>(suffix[i]))) {
             return false;
         }
     }
@@ -526,33 +568,32 @@ std::string url_decode(std::string_view s) {
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size() &&
-            std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
-            std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
-            auto hex = [](char c) -> int {
-                if (c >= '0' && c <= '9') return c - '0';
-                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                return c - 'A' + 10;
-            };
-            out.push_back(static_cast<char>((hex(s[i + 1]) << 4) | hex(s[i + 2])));
-            i += 2;
-        } else {
-            out.push_back(s[i]);
+        if (s[i] == '%' && i + 2 < s.size()) {
+            int hi = hex_digit_val(static_cast<unsigned char>(s[i + 1]));
+            int lo = hex_digit_val(static_cast<unsigned char>(s[i + 2]));
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
         }
+        out.push_back(s[i]);
     }
     return out;
 }
 
 std::string url_encode_path(std::string_view s) {
-    std::ostringstream oss;
+    std::string out;
+    out.reserve(s.size());
     for (unsigned char c : s) {
-        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
-            oss << static_cast<char>(c);
+        if (ascii_isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+            out.push_back(static_cast<char>(c));
         } else {
-            oss << '%' << std::uppercase << std::hex << std::setw(2) << std::setfill('0') << int(c);
+            char esc[3] = {'%', kHexUpper[(c >> 4) & 0xF], kHexUpper[c & 0xF]};
+            out.append(esc, 3);
         }
     }
-    return oss.str();
+    return out;
 }
 
 std::string base64_decode(std::string_view s) {
@@ -567,6 +608,7 @@ std::string base64_decode(std::string_view s) {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
     };
     std::string out;
+    out.reserve((s.size() * 3) / 4);
     int val = 0, valb = -8;
     for (unsigned char c : s) {
         if (T[c] == -1) continue;
@@ -583,33 +625,35 @@ std::string base64_decode(std::string_view s) {
 std::string md5_hex(std::string_view data) {
     unsigned char hash[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(ctx, EVP_md5(), nullptr);
-    EVP_DigestUpdate(ctx, data.data(), data.size());
-    EVP_DigestFinal_ex(ctx, hash, &len);
-    EVP_MD_CTX_free(ctx);
+    thread_local MdCtxGuard guard;
+    if (!guard.ctx) return "";
+    EVP_DigestInit_ex(guard.ctx, EVP_md5(), nullptr);
+    EVP_DigestUpdate(guard.ctx, data.data(), data.size());
+    EVP_DigestFinal_ex(guard.ctx, hash, &len);
 
-    std::ostringstream oss;
+    char hex[EVP_MAX_MD_SIZE * 2];
     for (unsigned int i = 0; i < len; ++i) {
-        oss << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(hash[i]);
+        hex[i * 2] = kHexLower[(hash[i] >> 4) & 0xF];
+        hex[i * 2 + 1] = kHexLower[hash[i] & 0xF];
     }
-    return oss.str();
+    return std::string(hex, len * 2);
 }
 
 std::string sha256_hex(std::string_view data) {
     unsigned char hash[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
-    EVP_DigestUpdate(ctx, data.data(), data.size());
-    EVP_DigestFinal_ex(ctx, hash, &len);
-    EVP_MD_CTX_free(ctx);
+    thread_local MdCtxGuard guard;
+    if (!guard.ctx) return "";
+    EVP_DigestInit_ex(guard.ctx, EVP_sha256(), nullptr);
+    EVP_DigestUpdate(guard.ctx, data.data(), data.size());
+    EVP_DigestFinal_ex(guard.ctx, hash, &len);
 
-    std::ostringstream oss;
+    char hex[EVP_MAX_MD_SIZE * 2];
     for (unsigned int i = 0; i < len; ++i) {
-        oss << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(hash[i]);
+        hex[i * 2] = kHexLower[(hash[i] >> 4) & 0xF];
+        hex[i * 2 + 1] = kHexLower[hash[i] & 0xF];
     }
-    return oss.str();
+    return std::string(hex, len * 2);
 }
 
 std::string resolve_relative_url(std::string_view base_url, std::string_view ref) {
@@ -861,9 +905,23 @@ bool preallocate_file(int fd, uint64_t size, bool keep_size) {
 bool parse_http_header_line(std::string_view line, std::string& out_key_lower, std::string& out_val) {
     size_t colon = line.find(':');
     if (colon == std::string_view::npos) return false;
-    out_key_lower = to_lower(trim(line.substr(0, colon)));
-    out_val = trim(line.substr(colon + 1));
-    return !out_key_lower.empty();
+    size_t ka = 0;
+    size_t kb = colon;
+    while (ka < kb && ascii_isspace(static_cast<unsigned char>(line[ka]))) ++ka;
+    while (kb > ka && ascii_isspace(static_cast<unsigned char>(line[kb - 1]))) --kb;
+    if (ka == kb) return false;
+
+    out_key_lower.resize(kb - ka);
+    for (size_t i = ka; i < kb; ++i) {
+        out_key_lower[i - ka] = static_cast<char>(ascii_tolower(static_cast<unsigned char>(line[i])));
+    }
+
+    size_t va = colon + 1;
+    size_t vb = line.size();
+    while (va < vb && ascii_isspace(static_cast<unsigned char>(line[va]))) ++va;
+    while (vb > va && ascii_isspace(static_cast<unsigned char>(line[vb - 1]))) --vb;
+    out_val.assign(line.data() + va, vb - va);
+    return true;
 }
 
 void init_logger(const std::filesystem::path& log_file, LogLevel min_level) {

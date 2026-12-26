@@ -386,7 +386,23 @@ void Daemon::launch_task(const TaskRecord& task_in) {
         if (!task.location.empty()) loc_opt = task.location;
         std::filesystem::path out_dir = resolve_base_dir(loc_opt, task.caller_cwd);
 
-        auto on_prog = [this](const DirectProgress& dp) {
+        std::string last_status = task.status;
+        std::string last_name = task.name;
+        std::string last_filename = task.output_filename;
+        std::string last_meta_json = task.meta_json;
+
+        auto on_prog = [this, &last_status, &last_name, &last_filename, &last_meta_json](const DirectProgress& dp) {
+            bool meta_changed =
+                (dp.status != last_status) ||
+                (!dp.final_filename.empty() && last_filename.empty()) ||
+                (!dp.display_name.empty() && dp.display_name != last_name) ||
+                (!dp.saved_paths_json.empty() && dp.saved_paths_json != last_meta_json);
+            if (!meta_changed && dp.status == "downloading") {
+                db_->update_task_progress(dp.task_id, dp.status, dp.total_bytes, dp.downloaded_bytes,
+                                          0, dp.speed_bps, dp.eta_seconds, dp.error_msg);
+                last_activity_ms_.store(now_ms());
+                return;
+            }
             auto cur = db_->get_task(dp.task_id);
             if (!cur) return;
             TaskRecord upd = *cur;
@@ -407,6 +423,10 @@ void Daemon::launch_task(const TaskRecord& task_in) {
             }
             if (upd.status == "completed" && upd.finished_at == 0) upd.finished_at = now_unix();
             db_->update_task(upd);
+            last_status = upd.status;
+            last_name = upd.name;
+            last_filename = upd.output_filename;
+            last_meta_json = upd.meta_json;
             if (upd.status == "downloading") last_activity_ms_.store(now_ms());
         };
 
@@ -469,6 +489,7 @@ void Daemon::launch_task(const TaskRecord& task_in) {
                 db_->update_task(upd);
             }
         }
+        wh->done.store(true, std::memory_order_release);
         last_activity_ms_.store(now_ms());
     });
 }
@@ -478,9 +499,7 @@ void Daemon::reap_finished_workers() {
     {
         std::lock_guard<std::mutex> lk(workers_mu_);
         for (auto it = workers_.begin(); it != workers_.end();) {
-            auto cur = db_->get_task(it->first);
-            if (!cur || cur->status == "completed" || cur->status == "failed" ||
-                cur->status == "paused" || cur->status == "cancelled") {
+            if (it->second->done.load(std::memory_order_acquire)) {
                 finished.push_back(it->second);
                 it = workers_.erase(it);
             } else {
@@ -692,7 +711,10 @@ Json probe_source_unified(const std::string& source,
                           SoulseekEngine* soulseek) {
     SourceKind k = classify_source(source);
     if (k == SourceKind::Soulseek) {
-        return soulseek ? soulseek->probe(source) : Json(JsonObject{{"error", Json("Soulseek unavailable")}});
+        if (soulseek) return soulseek->probe(source);
+        Json err = Json::object();
+        err["error"] = "Soulseek unavailable";
+        return err;
     }
     if (k == SourceKind::YtDlp) return ytdlp.probe(source);
     if (k == SourceKind::TorrentFile || k == SourceKind::TorrentUrl || k == SourceKind::Magnet) {
@@ -951,8 +973,17 @@ RemoteCompatDeps Daemon::make_remote_compat_deps() {
     };
     d.list_tasks = [this]() { return db_->list_tasks(); };
     d.get_task = [this](int64_t id) { return db_->get_task(id); };
+    d.get_torrent_summary = [this](int64_t id) -> std::optional<TorrentSummaryInfo> {
+        if (!torrent_) return std::nullopt;
+        auto s = torrent_->get_task_summary(id);
+        if (!s) return std::nullopt;
+        return TorrentSummaryInfo{std::move(s->info_hash), s->upload_speed_bps, s->peers, s->seeds};
+    };
     d.get_torrent_details = [this](int64_t id, const std::string& src) {
         return torrent_ ? torrent_->get_task_details(id, src) : Json::object();
+    };
+    d.get_torrent_details_flags = [this](int64_t id, const std::string& src, uint32_t flags) {
+        return torrent_ ? torrent_->get_task_details(id, src, flags) : Json::object();
     };
     d.save_torrent_bytes = [this](const std::string& raw) {
         return save_remote_torrent_bytes(raw);

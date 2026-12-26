@@ -20,6 +20,13 @@ std::string aria2_select_file_to_spec(std::string_view select_file);
 int task_status_to_transmission(std::string_view status);
 std::string task_status_to_aria2(std::string_view status);
 
+struct TorrentSummaryInfo {
+    std::string info_hash;
+    double upload_speed_bps = 0.0;
+    int peers = 0;
+    int seeds = 0;
+};
+
 struct RemoteCompatDeps {
     std::function<std::string()> get_download_dir;
     std::function<void(const std::string&)> set_download_dir;
@@ -30,7 +37,9 @@ struct RemoteCompatDeps {
 
     std::function<std::vector<TaskRecord>()> list_tasks;
     std::function<std::optional<TaskRecord>(int64_t id)> get_task;
+    std::function<std::optional<TorrentSummaryInfo>(int64_t task_id)> get_torrent_summary;
     std::function<Json(int64_t task_id, const std::string& source)> get_torrent_details;
+    std::function<Json(int64_t task_id, const std::string& source, uint32_t flags)> get_torrent_details_flags;
     std::function<std::string(const std::string& raw_bytes)> save_torrent_bytes;
     std::function<int64_t(const std::string& source,
                           const std::string& location,

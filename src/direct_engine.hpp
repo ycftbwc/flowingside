@@ -44,7 +44,8 @@ public:
                                          std::string* first_err = nullptr);
 
     // Apply shared CURLSH*, timeouts, TCP options, H2/H3, and User-Agent to a CURL* handle
-    void configure_easy(void* curl_easy, const std::string& url, bool allow_compression = true) const;
+    void configure_easy(void* curl_easy, const std::string& url,
+                        bool allow_compression = true, bool enable_altsvc = false) const;
 
 private:
     struct Impl;

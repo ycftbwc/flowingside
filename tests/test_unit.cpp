@@ -478,6 +478,11 @@ static void test_remote_compat_helpers() {
     assert(rows[0].as_array()[0].as_string() == "id");
     assert(rows[1].as_array()[0].as_int() == 7);
     assert(rows[1].as_array()[2].is_int());
+
+    // Unknown-only fields filter must return an empty object, not all fields
+    Json tgu = tr_call(Json::parse(R"({"method":"torrent-get","arguments":{"fields":["nonexistent_field_xyz"]}})"));
+    const auto& uarr = tgu.get("arguments").get("torrents").as_array();
+    assert(uarr.size() == 1 && uarr[0].is_object() && uarr[0].as_object().empty());
     assert(rows[1].as_array()[3].as_int() == 1699999000);
     assert(rows[1].as_array()[4].as_string() == "unit comment");
     assert(rows[1].as_array()[5].as_string() == "unit creator");
@@ -802,6 +807,174 @@ static void test_cache_db_batches(const std::filesystem::path& tmp_dir) {
     std::cout << "[PASS] cache_db_batches\n";
 }
 
+static void test_flat_json_and_simd_escapes() {
+    // Initializer-list construction, duplicate overwrite, erase
+    Json obj(JsonObject{{"a", Json(1)}, {"b", Json("two")}, {"a", Json(99)}});
+    assert(obj.as_object().size() == 2);
+    assert(obj.get("a").as_int() == 99);
+    assert(obj.as_object_mut().erase("b") == 1);
+    assert(!obj.contains("b"));
+    assert(obj.as_object_mut().erase("missing") == 0);
+
+    // SIMD escape scanning edge cases (>16 bytes, control char \x01, quotes, backslashes, newlines)
+    std::string nasty = "0123456789abcdef0123456789\"quoted\"\\slash\nnewline\t\x01" "end";
+    nasty.push_back('\x07');
+    nasty += "tail_past_sixteen_bytes_clean";
+    Json ej = Json::object();
+    ej["nasty"] = nasty;
+    ej["neg"] = int64_t(-9876543210123456LL);
+    ej["zero"] = int64_t(0);
+    ej["big"] = int64_t(123456789012345678LL);
+    std::string dumped = ej.dump();
+    assert(dumped.find("\\u0001") != std::string::npos);
+    assert(dumped.find("\\u0007") != std::string::npos);
+    Json ep = Json::parse(dumped);
+    assert(ep.get("nasty").as_string() == nasty);
+    assert(ep.get("neg").as_int() == -9876543210123456LL);
+    assert(ep.get("zero").as_int() == 0);
+    assert(ep.get("big").as_int() == 123456789012345678LL);
+
+    // Large object (>100 keys) hitting hybrid linear->hash parser path + duplicate overwrite
+    std::string big_raw = "{";
+    for (int i = 0; i < 120; ++i) {
+        if (i > 0) big_raw += ",";
+        big_raw += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
+    }
+    big_raw += ",\"k5\":9999,\"k110\":8888}";
+    Json bp = Json::parse(big_raw);
+    assert(bp.as_object().size() == 120);
+    assert(bp.get("k5").as_int() == 9999);
+    assert(bp.get("k110").as_int() == 8888);
+    assert(bp.get("k0").as_int() == 0);
+    assert(bp.get("k119").as_int() == 119);
+
+    // Fast-float and fallback decimal precision checks
+    Json fj = Json::parse(R"({"a":0.33,"b":-12345.6789,"c":1e-9,"d":12345678901234567890.5})");
+    assert(std::abs(fj.get("a").as_double() - 0.33) < 1e-15);
+    assert(std::abs(fj.get("b").as_double() - (-12345.6789)) < 1e-12);
+    assert(std::abs(fj.get("c").as_double() - 1e-9) < 1e-24);
+    assert(std::abs(fj.get("d").as_double() - 12345678901234567890.5) / 12345678901234567890.5 < 1e-14);
+    std::cout << "[PASS] flat_json_and_simd_escapes\n";
+}
+
+static void test_aes128_cbc_decrypt_inplace_multi() {
+    const uint8_t key[16] = {10,20,30,40,50,60,70,80,90,100,110,120,130,140,150,160};
+    const uint8_t iv[16]  = {1,3,5,7,9,11,13,15,2,4,6,8,10,12,14,16};
+    for (size_t plain_len : {size_t(1), size_t(16), size_t(65535), size_t(5 * 1024 * 1024 + 3)}) {
+        std::string plain(plain_len, '\0');
+        for (size_t i = 0; i < plain_len; ++i) plain[i] = static_cast<char>((i * 37 + 13) & 0xFF);
+        size_t pad = 16 - (plain_len % 16);
+        std::string padded = plain;
+        padded.append(pad, static_cast<char>(pad));
+        std::string cipher(padded.size(), '\0');
+
+        AES_KEY ek;
+        AES_set_encrypt_key(key, 128, &ek);
+        uint8_t iv_m[16];
+        std::memcpy(iv_m, iv, 16);
+        AES_cbc_encrypt(reinterpret_cast<const unsigned char*>(padded.data()),
+                        reinterpret_cast<unsigned char*>(cipher.data()),
+                        padded.size(), &ek, iv_m, AES_ENCRYPT);
+
+        std::string ip = cipher;
+        assert(aes128_cbc_decrypt_inplace(ip, key, iv));
+        assert(ip == plain);
+
+        std::string oo;
+        assert(aes128_cbc_decrypt_bytes(cipher, key, iv, oo));
+        assert(oo == plain);
+    }
+    // Corrupt padding rejection
+    std::string bad(32, 0x42);
+    assert(!aes128_cbc_decrypt_inplace(bad, key, iv));
+    std::cout << "[PASS] aes128_cbc_decrypt_inplace_multi\n";
+}
+
+static void test_disk_writer_pwritev_and_adaptive(const std::filesystem::path& tmp_dir) {
+    // Test <=4 streams (512 KiB coalesce) and >4 streams (128 KiB adaptive flush + pwritev)
+    for (int nstreams : {2, 8}) {
+        auto path = tmp_dir / ("dw_adapt_" + std::to_string(nstreams) + ".bin");
+        constexpr size_t kChunk = 32 * 1024;
+        constexpr size_t kChunksPer = 18;  // 576 KiB per stream (forces pwritev flushes!)
+        const size_t stream_sz = kChunk * kChunksPer;
+        const size_t total = stream_sz * static_cast<size_t>(nstreams);
+        std::vector<uint8_t> expected(total, 0);
+
+        DiskWriter dw;
+        std::string err;
+        assert(dw.open(path, total, true, err));
+        std::vector<uint8_t> buf(kChunk);
+        for (size_t c = 0; c < kChunksPer; ++c) {
+            for (int s = 0; s < nstreams; ++s) {
+                uint8_t val = static_cast<uint8_t>((s * 31 + c * 7) & 0xFF);
+                std::memset(buf.data(), val, kChunk);
+                size_t off = static_cast<size_t>(s) * stream_sz + c * kChunk;
+                std::memset(expected.data() + off, val, kChunk);
+                assert(dw.write_at(off, buf.data(), kChunk, err));
+            }
+        }
+        // Overwrite a small slice mid-stream to verify overlap flush ordering
+        std::vector<uint8_t> ov(4096, 0xEE);
+        size_t ov_off = 3000;
+        std::memset(expected.data() + ov_off, 0xEE, ov.size());
+        assert(dw.write_at(ov_off, ov.data(), ov.size(), err));
+        assert(dw.close(err));
+
+        std::ifstream in(path, std::ios::binary);
+        std::vector<uint8_t> actual(total);
+        in.read(reinterpret_cast<char*>(actual.data()), static_cast<std::streamsize>(total));
+        assert(actual == expected);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    std::cout << "[PASS] disk_writer_pwritev_and_adaptive\n";
+}
+
+static void test_remote_api_split_packet() {
+    Config cfg;
+    cfg.remote.enabled = true;
+    cfg.remote.bind = "127.0.0.1";
+    cfg.remote.port = 0;
+    cfg.remote.token = "tok";
+    RemoteApi api(cfg, [](const HttpRequest& req) {
+        Json j = Json::object();
+        j["body"] = req.raw_body;
+        return HttpResponse::json(j, 200);
+    });
+    assert(api.start());
+
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct timeval tv {2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(api.port()));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    const std::string body = R"({"hello":"world"})";
+    const std::string hdrs =
+        "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+    assert(safe_send(fd, hdrs.data(), hdrs.size()) == static_cast<ssize_t>(hdrs.size()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    assert(safe_send(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size()));
+
+    std::string resp;
+    char buf[2048];
+    while (true) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    api.stop();
+    assert(resp.find("200 OK") != std::string::npos);
+    assert(resp.find("world") != std::string::npos);
+    std::cout << "[PASS] remote_api_split_packet\n";
+}
+
 int main() {
     auto tmp_dir = std::filesystem::current_path() / "build" / "unit_tmp";
     std::error_code ec;
@@ -822,6 +995,10 @@ int main() {
     test_aes128_cbc_decrypt();
     test_remote_api_keep_alive();
     test_cache_db_batches(tmp_dir);
+    test_flat_json_and_simd_escapes();
+    test_aes128_cbc_decrypt_inplace_multi();
+    test_disk_writer_pwritev_and_adaptive(tmp_dir);
+    test_remote_api_split_packet();
 
     std::filesystem::remove_all(tmp_dir, ec);
     std::cout << "ALL C++ UNIT TESTS PASSED!\n";

@@ -35,6 +35,7 @@ private:
     struct WorkerHandle {
         std::atomic<bool> pause_flag{false};
         std::atomic<bool> cancel_flag{false};
+        std::atomic<bool> done{false};
         std::thread thread;
     };
 

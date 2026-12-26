@@ -16,6 +16,13 @@ std::string col_str(sqlite3_stmt* st, int col) {
     return txt ? std::string(reinterpret_cast<const char*>(txt), static_cast<size_t>(len)) : std::string();
 }
 
+inline void col_str_into(sqlite3_stmt* st, int col, std::string& dst) {
+    const unsigned char* txt = sqlite3_column_text(st, col);
+    int len = sqlite3_column_bytes(st, col);
+    if (txt && len > 0) dst.assign(reinterpret_cast<const char*>(txt), static_cast<size_t>(len));
+    else dst.clear();
+}
+
 std::vector<uint8_t> col_blob(sqlite3_stmt* st, int col) {
     const void* p = sqlite3_column_blob(st, col);
     int len = sqlite3_column_bytes(st, col);
@@ -25,16 +32,18 @@ std::vector<uint8_t> col_blob(sqlite3_stmt* st, int col) {
 }
 
 void bind_str(sqlite3_stmt* st, int idx, const std::string& s) {
-    sqlite3_bind_text(st, idx, s.c_str(), static_cast<int>(s.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, idx, s.c_str(), static_cast<int>(s.size()), SQLITE_STATIC);
 }
+void bind_str(sqlite3_stmt*, int, std::string&&) = delete;
 
 void bind_blob(sqlite3_stmt* st, int idx, const std::vector<uint8_t>& b) {
     if (b.empty()) {
         sqlite3_bind_null(st, idx);
     } else {
-        sqlite3_bind_blob(st, idx, b.data(), static_cast<int>(b.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_blob(st, idx, b.data(), static_cast<int>(b.size()), SQLITE_STATIC);
     }
 }
+void bind_blob(sqlite3_stmt*, int, std::vector<uint8_t>&&) = delete;
 
 struct CachedStmtReset {
     sqlite3_stmt* st = nullptr;
@@ -46,20 +55,13 @@ struct CachedStmtReset {
         }
     }
 };
-
-struct StmtGuard {
-    sqlite3_stmt* st = nullptr;
-    ~StmtGuard() {
-        if (st) sqlite3_finalize(st);
-    }
-};
 }  // namespace
 
 CacheDB::CacheDB(const std::filesystem::path& db_path) {
     std::error_code ec;
     std::filesystem::create_directories(db_path.parent_path(), ec);
     if (sqlite3_open_v2(db_path.c_str(), &db_,
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
                         nullptr) != SQLITE_OK) {
         std::string err = db_ ? sqlite3_errmsg(db_) : "sqlite3_open_v2 failed";
         if (db_) sqlite3_close(db_);
@@ -70,8 +72,10 @@ CacheDB::CacheDB(const std::filesystem::path& db_path) {
     exec_sql("PRAGMA synchronous=NORMAL;");
     exec_sql("PRAGMA temp_store=MEMORY;");
     exec_sql("PRAGMA busy_timeout=5000;");
-    exec_sql("PRAGMA cache_size=-16384;");
-    exec_sql("PRAGMA mmap_size=67108864;");
+    exec_sql("PRAGMA cache_size=-32768;");
+    exec_sql("PRAGMA mmap_size=134217728;");
+    exec_sql("PRAGMA wal_autocheckpoint=4000;");
+    exec_sql("PRAGMA journal_size_limit=67108864;");
     init_schema();
 }
 
@@ -303,35 +307,35 @@ void CacheDB::init_schema() {
 
 int64_t CacheDB::create_task(const TaskRecord& t) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    const char* sql = R"SQL(
+    static constexpr const char kSql[] = R"SQL(
         INSERT INTO tasks (type, source, name, location, caller_cwd, output_filename,
                            selected_files, status, created_at, scheduled_at, started_at,
                            finished_at, total_bytes, downloaded_bytes, uploaded_bytes,
                            speed_bps, eta_seconds, error_msg, meta_json)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     )SQL";
-    sqlite3_prepare_v2(db_, sql, -1, &g.st, nullptr);
-    bind_str(g.st, 1, t.type);
-    bind_str(g.st, 2, t.source);
-    bind_str(g.st, 3, t.name);
-    bind_str(g.st, 4, t.location);
-    bind_str(g.st, 5, t.caller_cwd);
-    bind_str(g.st, 6, t.output_filename);
-    bind_str(g.st, 7, t.selected_files);
-    bind_str(g.st, 8, t.status);
-    sqlite3_bind_int64(g.st, 9, t.created_at ? t.created_at : now_unix());
-    sqlite3_bind_int64(g.st, 10, t.scheduled_at);
-    sqlite3_bind_int64(g.st, 11, t.started_at);
-    sqlite3_bind_int64(g.st, 12, t.finished_at);
-    sqlite3_bind_int64(g.st, 13, static_cast<int64_t>(t.total_bytes));
-    sqlite3_bind_int64(g.st, 14, static_cast<int64_t>(t.downloaded_bytes));
-    sqlite3_bind_int64(g.st, 15, static_cast<int64_t>(t.uploaded_bytes));
-    sqlite3_bind_double(g.st, 16, t.speed_bps);
-    sqlite3_bind_int64(g.st, 17, t.eta_seconds);
-    bind_str(g.st, 18, t.error_msg);
-    bind_str(g.st, 19, t.meta_json);
-    if (sqlite3_step(g.st) != SQLITE_DONE) {
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, t.type);
+    bind_str(st, 2, t.source);
+    bind_str(st, 3, t.name);
+    bind_str(st, 4, t.location);
+    bind_str(st, 5, t.caller_cwd);
+    bind_str(st, 6, t.output_filename);
+    bind_str(st, 7, t.selected_files);
+    bind_str(st, 8, t.status);
+    sqlite3_bind_int64(st, 9, t.created_at ? t.created_at : now_unix());
+    sqlite3_bind_int64(st, 10, t.scheduled_at);
+    sqlite3_bind_int64(st, 11, t.started_at);
+    sqlite3_bind_int64(st, 12, t.finished_at);
+    sqlite3_bind_int64(st, 13, static_cast<int64_t>(t.total_bytes));
+    sqlite3_bind_int64(st, 14, static_cast<int64_t>(t.downloaded_bytes));
+    sqlite3_bind_int64(st, 15, static_cast<int64_t>(t.uploaded_bytes));
+    sqlite3_bind_double(st, 16, t.speed_bps);
+    sqlite3_bind_int64(st, 17, t.eta_seconds);
+    bind_str(st, 18, t.error_msg);
+    bind_str(st, 19, t.meta_json);
+    if (sqlite3_step(st) != SQLITE_DONE) {
         throw std::runtime_error(sqlite3_errmsg(db_));
     }
     return sqlite3_last_insert_rowid(db_);
@@ -398,14 +402,14 @@ namespace {
 TaskRecord row_to_task(sqlite3_stmt* st) {
     TaskRecord t;
     t.id = sqlite3_column_int64(st, 0);
-    t.type = col_str(st, 1);
-    t.source = col_str(st, 2);
-    t.name = col_str(st, 3);
-    t.location = col_str(st, 4);
-    t.caller_cwd = col_str(st, 5);
-    t.output_filename = col_str(st, 6);
-    t.selected_files = col_str(st, 7);
-    t.status = col_str(st, 8);
+    col_str_into(st, 1, t.type);
+    col_str_into(st, 2, t.source);
+    col_str_into(st, 3, t.name);
+    col_str_into(st, 4, t.location);
+    col_str_into(st, 5, t.caller_cwd);
+    col_str_into(st, 6, t.output_filename);
+    col_str_into(st, 7, t.selected_files);
+    col_str_into(st, 8, t.status);
     t.created_at = sqlite3_column_int64(st, 9);
     t.scheduled_at = sqlite3_column_int64(st, 10);
     t.started_at = sqlite3_column_int64(st, 11);
@@ -415,8 +419,8 @@ TaskRecord row_to_task(sqlite3_stmt* st) {
     t.uploaded_bytes = static_cast<uint64_t>(sqlite3_column_int64(st, 15));
     t.speed_bps = sqlite3_column_double(st, 16);
     t.eta_seconds = sqlite3_column_int64(st, 17);
-    t.error_msg = col_str(st, 18);
-    t.meta_json = col_str(st, 19);
+    col_str_into(st, 18, t.error_msg);
+    col_str_into(st, 19, t.meta_json);
     return t;
 }
 }  // namespace
@@ -458,38 +462,41 @@ std::vector<TaskRecord> CacheDB::list_tasks() {
 bool CacheDB::delete_task(int64_t id) {
     std::lock_guard<std::mutex> lk(mu_);
     {
-        StmtGuard g1;
-        sqlite3_prepare_v2(db_, "DELETE FROM segment_progress WHERE task_id=?", -1, &g1.st, nullptr);
-        sqlite3_bind_int64(g1.st, 1, id);
-        sqlite3_step(g1.st);
+        static constexpr const char kDelSeg[] = "DELETE FROM segment_progress WHERE task_id=?";
+        sqlite3_stmt* st = cached_stmt(kDelSeg);
+        CachedStmtReset reset(st);
+        sqlite3_bind_int64(st, 1, id);
+        sqlite3_step(st);
     }
-    StmtGuard g2;
-    sqlite3_prepare_v2(db_, "DELETE FROM tasks WHERE id=?", -1, &g2.st, nullptr);
-    sqlite3_bind_int64(g2.st, 1, id);
-    if (sqlite3_step(g2.st) != SQLITE_DONE) return false;
+    static constexpr const char kDelTask[] = "DELETE FROM tasks WHERE id=?";
+    sqlite3_stmt* st = cached_stmt(kDelTask);
+    CachedStmtReset reset(st);
+    sqlite3_bind_int64(st, 1, id);
+    if (sqlite3_step(st) != SQLITE_DONE) return false;
     return sqlite3_changes(db_) > 0;
 }
 
 void CacheDB::set_kv(const std::string& key, const std::vector<uint8_t>& val) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "INSERT INTO kv_state(key, value, updated_at) VALUES(?, ?, ?) "
-                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, key);
-    bind_blob(g.st, 2, val);
-    sqlite3_bind_int64(g.st, 3, now_unix());
-    sqlite3_step(g.st);
+    static constexpr const char kSql[] =
+        "INSERT INTO kv_state(key, value, updated_at) VALUES(?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, key);
+    bind_blob(st, 2, val);
+    sqlite3_bind_int64(st, 3, now_unix());
+    sqlite3_step(st);
 }
 
 std::optional<std::vector<uint8_t>> CacheDB::get_kv(const std::string& key) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_, "SELECT value FROM kv_state WHERE key=?", -1, &g.st, nullptr);
-    bind_str(g.st, 1, key);
-    if (sqlite3_step(g.st) == SQLITE_ROW) {
-        return col_blob(g.st, 0);
+    static constexpr const char kSql[] = "SELECT value FROM kv_state WHERE key=?";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, key);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        return col_blob(st, 0);
     }
     return std::nullopt;
 }
@@ -498,8 +505,7 @@ void CacheDB::upsert_torrent_meta(const TorrentMetaRecord& r) {
     std::lock_guard<std::mutex> lk(mu_);
     std::string key = !r.info_hash_v2.empty() ? r.info_hash_v2 : r.info_hash_v1;
     if (key.empty()) key = r.source_key;
-    StmtGuard g;
-    const char* sql = R"SQL(
+    static constexpr const char kSql[] = R"SQL(
         INSERT INTO torrent_meta_cache (
             info_hash, info_hash_v1, info_hash_v2, source_key, name, version,
             total_size, piece_length, num_pieces, is_private, files_json,
@@ -523,40 +529,41 @@ void CacheDB::upsert_torrent_meta(const TorrentMetaRecord& r) {
             resume_data=COALESCE(excluded.resume_data, torrent_meta_cache.resume_data),
             updated_at=excluded.updated_at
     )SQL";
-    sqlite3_prepare_v2(db_, sql, -1, &g.st, nullptr);
-    bind_str(g.st, 1, key);
-    bind_str(g.st, 2, r.info_hash_v1);
-    bind_str(g.st, 3, r.info_hash_v2);
-    bind_str(g.st, 4, r.source_key);
-    bind_str(g.st, 5, r.name);
-    bind_str(g.st, 6, r.version);
-    sqlite3_bind_int64(g.st, 7, static_cast<int64_t>(r.total_size));
-    sqlite3_bind_int64(g.st, 8, r.piece_length);
-    sqlite3_bind_int64(g.st, 9, r.num_pieces);
-    sqlite3_bind_int(g.st, 10, r.is_private ? 1 : 0);
-    bind_str(g.st, 11, r.files_json);
-    bind_str(g.st, 12, r.trackers_json);
-    bind_str(g.st, 13, r.web_seeds_json);
-    bind_str(g.st, 14, r.magnet_uri);
-    bind_blob(g.st, 15, r.raw_torrent);
-    bind_blob(g.st, 16, r.resume_data);
-    sqlite3_bind_int64(g.st, 17, r.updated_at ? r.updated_at : now_unix());
-    sqlite3_step(g.st);
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, key);
+    bind_str(st, 2, r.info_hash_v1);
+    bind_str(st, 3, r.info_hash_v2);
+    bind_str(st, 4, r.source_key);
+    bind_str(st, 5, r.name);
+    bind_str(st, 6, r.version);
+    sqlite3_bind_int64(st, 7, static_cast<int64_t>(r.total_size));
+    sqlite3_bind_int64(st, 8, r.piece_length);
+    sqlite3_bind_int64(st, 9, r.num_pieces);
+    sqlite3_bind_int(st, 10, r.is_private ? 1 : 0);
+    bind_str(st, 11, r.files_json);
+    bind_str(st, 12, r.trackers_json);
+    bind_str(st, 13, r.web_seeds_json);
+    bind_str(st, 14, r.magnet_uri);
+    bind_blob(st, 15, r.raw_torrent);
+    bind_blob(st, 16, r.resume_data);
+    sqlite3_bind_int64(st, 17, r.updated_at ? r.updated_at : now_unix());
+    sqlite3_step(st);
 }
 
 void CacheDB::update_torrent_resume_data(const std::string& info_hash, const std::vector<uint8_t>& resume_data) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "UPDATE torrent_meta_cache SET resume_data=?, updated_at=? "
-                       "WHERE info_hash=? OR info_hash_v1=? OR info_hash_v2=?",
-                       -1, &g.st, nullptr);
-    bind_blob(g.st, 1, resume_data);
-    sqlite3_bind_int64(g.st, 2, now_unix());
-    bind_str(g.st, 3, info_hash);
-    bind_str(g.st, 4, info_hash);
-    bind_str(g.st, 5, info_hash);
-    sqlite3_step(g.st);
+    static constexpr const char kSql[] =
+        "UPDATE torrent_meta_cache SET resume_data=?, updated_at=? "
+        "WHERE info_hash=? OR info_hash_v1=? OR info_hash_v2=?";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_blob(st, 1, resume_data);
+    sqlite3_bind_int64(st, 2, now_unix());
+    bind_str(st, 3, info_hash);
+    bind_str(st, 4, info_hash);
+    bind_str(st, 5, info_hash);
+    sqlite3_step(st);
 }
 
 namespace {
@@ -584,8 +591,7 @@ TorrentMetaRecord row_to_torrent_meta(sqlite3_stmt* st) {
 
 std::optional<TorrentMetaRecord> CacheDB::find_torrent_meta_by_hash(const std::string& info_hash) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    const char* sql = R"SQL(
+    static constexpr const char kSql[] = R"SQL(
         SELECT info_hash_v1, info_hash_v2, source_key, name, version, total_size, piece_length,
                num_pieces, is_private, files_json, trackers_json, web_seeds_json, magnet_uri,
                raw_torrent, resume_data, updated_at
@@ -593,18 +599,18 @@ std::optional<TorrentMetaRecord> CacheDB::find_torrent_meta_by_hash(const std::s
         WHERE info_hash=? OR info_hash_v1=? OR info_hash_v2=?
         LIMIT 1
     )SQL";
-    sqlite3_prepare_v2(db_, sql, -1, &g.st, nullptr);
-    bind_str(g.st, 1, info_hash);
-    bind_str(g.st, 2, info_hash);
-    bind_str(g.st, 3, info_hash);
-    if (sqlite3_step(g.st) == SQLITE_ROW) return row_to_torrent_meta(g.st);
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, info_hash);
+    bind_str(st, 2, info_hash);
+    bind_str(st, 3, info_hash);
+    if (sqlite3_step(st) == SQLITE_ROW) return row_to_torrent_meta(st);
     return std::nullopt;
 }
 
 std::optional<TorrentMetaRecord> CacheDB::find_torrent_meta_by_source(const std::string& source_key) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    const char* sql = R"SQL(
+    static constexpr const char kSql[] = R"SQL(
         SELECT info_hash_v1, info_hash_v2, source_key, name, version, total_size, piece_length,
                num_pieces, is_private, files_json, trackers_json, web_seeds_json, magnet_uri,
                raw_torrent, resume_data, updated_at
@@ -612,9 +618,10 @@ std::optional<TorrentMetaRecord> CacheDB::find_torrent_meta_by_source(const std:
         WHERE source_key=?
         LIMIT 1
     )SQL";
-    sqlite3_prepare_v2(db_, sql, -1, &g.st, nullptr);
-    bind_str(g.st, 1, source_key);
-    if (sqlite3_step(g.st) == SQLITE_ROW) return row_to_torrent_meta(g.st);
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, source_key);
+    if (sqlite3_step(st) == SQLITE_ROW) return row_to_torrent_meta(st);
     return std::nullopt;
 }
 
@@ -702,21 +709,19 @@ void CacheDB::upsert_trackers_batch(const std::vector<TrackerRecord>& trackers) 
     std::lock_guard<std::mutex> lk(mu_);
     exec_sql("BEGIN IMMEDIATE;");
     try {
-        StmtGuard g;
-        sqlite3_prepare_v2(db_,
-                           "INSERT INTO trackers(url, protocol, source_list, score) VALUES(?, ?, ?, ?) "
-                           "ON CONFLICT(url) DO UPDATE SET "
-                           "protocol=excluded.protocol, "
-                           "source_list=CASE WHEN excluded.source_list!='' THEN excluded.source_list ELSE trackers.source_list END",
-                           -1, &g.st, nullptr);
+        static constexpr const char kSql[] =
+            "INSERT INTO trackers(url, protocol, source_list, score) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(url) DO UPDATE SET "
+            "protocol=excluded.protocol, "
+            "source_list=CASE WHEN excluded.source_list!='' THEN excluded.source_list ELSE trackers.source_list END";
+        sqlite3_stmt* st = cached_stmt(kSql);
         for (const auto& t : trackers) {
-            sqlite3_reset(g.st);
-            sqlite3_clear_bindings(g.st);
-            bind_str(g.st, 1, t.url);
-            bind_str(g.st, 2, t.protocol);
-            bind_str(g.st, 3, t.source_list);
-            sqlite3_bind_double(g.st, 4, t.score);
-            sqlite3_step(g.st);
+            CachedStmtReset reset(st);
+            bind_str(st, 1, t.url);
+            bind_str(st, 2, t.protocol);
+            bind_str(st, 3, t.source_list);
+            sqlite3_bind_double(st, 4, t.score);
+            sqlite3_step(st);
         }
         exec_sql("COMMIT;");
     } catch (...) {
@@ -757,27 +762,27 @@ void CacheDB::record_tracker_result(const std::string& url, bool ok, int latency
 
 std::vector<TrackerRecord> CacheDB::get_best_trackers(size_t limit) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "SELECT url, protocol, source_list, latency_ms, peers_returned, seeders, leechers, "
-                       "consecutive_failures, score, last_announce_at, last_success_at "
-                       "FROM trackers WHERE consecutive_failures < 8 ORDER BY score DESC, peers_returned DESC LIMIT ?",
-                       -1, &g.st, nullptr);
-    sqlite3_bind_int64(g.st, 1, static_cast<int64_t>(limit));
+    static constexpr const char kSql[] =
+        "SELECT url, protocol, source_list, latency_ms, peers_returned, seeders, leechers, "
+        "consecutive_failures, score, last_announce_at, last_success_at "
+        "FROM trackers WHERE consecutive_failures < 8 ORDER BY score DESC, peers_returned DESC LIMIT ?";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    sqlite3_bind_int64(st, 1, static_cast<int64_t>(limit));
     std::vector<TrackerRecord> out;
-    while (sqlite3_step(g.st) == SQLITE_ROW) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
         TrackerRecord r;
-        r.url = col_str(g.st, 0);
-        r.protocol = col_str(g.st, 1);
-        r.source_list = col_str(g.st, 2);
-        r.latency_ms = sqlite3_column_int(g.st, 3);
-        r.peers_returned = sqlite3_column_int(g.st, 4);
-        r.seeders = sqlite3_column_int(g.st, 5);
-        r.leechers = sqlite3_column_int(g.st, 6);
-        r.consecutive_failures = sqlite3_column_int(g.st, 7);
-        r.score = sqlite3_column_double(g.st, 8);
-        r.last_announce_at = sqlite3_column_int64(g.st, 9);
-        r.last_success_at = sqlite3_column_int64(g.st, 10);
+        r.url = col_str(st, 0);
+        r.protocol = col_str(st, 1);
+        r.source_list = col_str(st, 2);
+        r.latency_ms = sqlite3_column_int(st, 3);
+        r.peers_returned = sqlite3_column_int(st, 4);
+        r.seeders = sqlite3_column_int(st, 5);
+        r.leechers = sqlite3_column_int(st, 6);
+        r.consecutive_failures = sqlite3_column_int(st, 7);
+        r.score = sqlite3_column_double(st, 8);
+        r.last_announce_at = sqlite3_column_int64(st, 9);
+        r.last_success_at = sqlite3_column_int64(st, 10);
         out.push_back(std::move(r));
     }
     return out;
@@ -786,31 +791,32 @@ std::vector<TrackerRecord> CacheDB::get_best_trackers(size_t limit) {
 void CacheDB::set_tracker_list_meta(const std::string& list_url, const std::string& etag,
                                     const std::string& last_modified, int count) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "INSERT INTO tracker_list_meta(list_url, etag, last_modified, last_fetched_at, tracker_count) "
-                       "VALUES(?, ?, ?, ?, ?) ON CONFLICT(list_url) DO UPDATE SET "
-                       "etag=excluded.etag, last_modified=excluded.last_modified, "
-                       "last_fetched_at=excluded.last_fetched_at, tracker_count=excluded.tracker_count",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, list_url);
-    bind_str(g.st, 2, etag);
-    bind_str(g.st, 3, last_modified);
-    sqlite3_bind_int64(g.st, 4, now_unix());
-    sqlite3_bind_int(g.st, 5, count);
-    sqlite3_step(g.st);
+    static constexpr const char kSql[] =
+        "INSERT INTO tracker_list_meta(list_url, etag, last_modified, last_fetched_at, tracker_count) "
+        "VALUES(?, ?, ?, ?, ?) ON CONFLICT(list_url) DO UPDATE SET "
+        "etag=excluded.etag, last_modified=excluded.last_modified, "
+        "last_fetched_at=excluded.last_fetched_at, tracker_count=excluded.tracker_count";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, list_url);
+    bind_str(st, 2, etag);
+    bind_str(st, 3, last_modified);
+    sqlite3_bind_int64(st, 4, now_unix());
+    sqlite3_bind_int(st, 5, count);
+    sqlite3_step(st);
 }
 
 std::optional<std::pair<std::string, std::string>> CacheDB::get_tracker_list_validators(
     const std::string& list_url, int64_t& last_fetched_at) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_, "SELECT etag, last_modified, last_fetched_at FROM tracker_list_meta WHERE list_url=?",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, list_url);
-    if (sqlite3_step(g.st) == SQLITE_ROW) {
-        last_fetched_at = sqlite3_column_int64(g.st, 2);
-        return std::make_pair(col_str(g.st, 0), col_str(g.st, 1));
+    static constexpr const char kSql[] =
+        "SELECT etag, last_modified, last_fetched_at FROM tracker_list_meta WHERE list_url=?";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, list_url);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        last_fetched_at = sqlite3_column_int64(st, 2);
+        return std::make_pair(col_str(st, 0), col_str(st, 1));
     }
     last_fetched_at = 0;
     return std::nullopt;
@@ -950,39 +956,39 @@ std::optional<HostCapabilityRecord> CacheDB::get_host_capability(const std::stri
 void CacheDB::upsert_stream_meta(const std::string& url, const std::string& stream_type,
                                  double duration_sec, const std::string& variants_json) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "INSERT INTO stream_meta_cache(url, stream_type, duration_sec, variants_json, cached_at) "
-                       "VALUES(?, ?, ?, ?, ?) ON CONFLICT(url) DO UPDATE SET "
-                       "stream_type=excluded.stream_type, duration_sec=excluded.duration_sec, "
-                       "variants_json=excluded.variants_json, cached_at=excluded.cached_at",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, url);
-    bind_str(g.st, 2, stream_type);
-    sqlite3_bind_double(g.st, 3, duration_sec);
-    bind_str(g.st, 4, variants_json);
-    sqlite3_bind_int64(g.st, 5, now_unix());
-    sqlite3_step(g.st);
+    static constexpr const char kSql[] =
+        "INSERT INTO stream_meta_cache(url, stream_type, duration_sec, variants_json, cached_at) "
+        "VALUES(?, ?, ?, ?, ?) ON CONFLICT(url) DO UPDATE SET "
+        "stream_type=excluded.stream_type, duration_sec=excluded.duration_sec, "
+        "variants_json=excluded.variants_json, cached_at=excluded.cached_at";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, url);
+    bind_str(st, 2, stream_type);
+    sqlite3_bind_double(st, 3, duration_sec);
+    bind_str(st, 4, variants_json);
+    sqlite3_bind_int64(st, 5, now_unix());
+    sqlite3_step(st);
 }
 
 std::optional<Json> CacheDB::get_stream_meta(const std::string& url) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "SELECT stream_type, duration_sec, variants_json, cached_at FROM stream_meta_cache WHERE url=?",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, url);
-    if (sqlite3_step(g.st) == SQLITE_ROW) {
+    static constexpr const char kSql[] =
+        "SELECT stream_type, duration_sec, variants_json, cached_at FROM stream_meta_cache WHERE url=?";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, url);
+    if (sqlite3_step(st) == SQLITE_ROW) {
         Json j = Json::object();
         j["url"] = url;
-        j["stream_type"] = col_str(g.st, 0);
-        j["duration_sec"] = sqlite3_column_double(g.st, 1);
+        j["stream_type"] = col_str(st, 0);
+        j["duration_sec"] = sqlite3_column_double(st, 1);
         try {
-            j["variants"] = Json::parse(col_str(g.st, 2));
+            j["variants"] = Json::parse(col_str(st, 2));
         } catch (...) {
             j["variants"] = Json::array();
         }
-        j["cached_at"] = static_cast<int64_t>(sqlite3_column_int64(g.st, 3));
+        j["cached_at"] = static_cast<int64_t>(sqlite3_column_int64(st, 3));
         return j;
     }
     return std::nullopt;
@@ -990,30 +996,30 @@ std::optional<Json> CacheDB::get_stream_meta(const std::string& url) {
 
 void CacheDB::upsert_ytdlp_meta(const std::string& source, const std::string& meta_json) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "INSERT INTO ytdlp_meta_cache(source, meta_json, cached_at) "
-                       "VALUES(?, ?, ?) ON CONFLICT(source) DO UPDATE SET "
-                       "meta_json=excluded.meta_json, cached_at=excluded.cached_at",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, source);
-    bind_str(g.st, 2, meta_json);
-    sqlite3_bind_int64(g.st, 3, now_unix());
-    sqlite3_step(g.st);
+    static constexpr const char kSql[] =
+        "INSERT INTO ytdlp_meta_cache(source, meta_json, cached_at) "
+        "VALUES(?, ?, ?) ON CONFLICT(source) DO UPDATE SET "
+        "meta_json=excluded.meta_json, cached_at=excluded.cached_at";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, source);
+    bind_str(st, 2, meta_json);
+    sqlite3_bind_int64(st, 3, now_unix());
+    sqlite3_step(st);
 }
 
 std::optional<Json> CacheDB::get_ytdlp_meta(const std::string& source) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "SELECT meta_json, cached_at FROM ytdlp_meta_cache WHERE source=?",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, source);
-    if (sqlite3_step(g.st) == SQLITE_ROW) {
+    static constexpr const char kSql[] =
+        "SELECT meta_json, cached_at FROM ytdlp_meta_cache WHERE source=?";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, source);
+    if (sqlite3_step(st) == SQLITE_ROW) {
         try {
-            Json j = Json::parse(col_str(g.st, 0));
+            Json j = Json::parse(col_str(st, 0));
             if (j.is_object()) {
-                j["cached_at"] = static_cast<int64_t>(sqlite3_column_int64(g.st, 1));
+                j["cached_at"] = static_cast<int64_t>(sqlite3_column_int64(st, 1));
                 return j;
             }
         } catch (...) {
@@ -1121,30 +1127,30 @@ std::optional<SlskPeerRecord> CacheDB::get_slsk_peer(const std::string& username
 
 void CacheDB::upsert_slsk_search_cache(const std::string& query, const std::string& results_json) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "INSERT INTO slsk_search_cache(query, results_json, cached_at) "
-                       "VALUES(?, ?, ?) ON CONFLICT(query) DO UPDATE SET "
-                       "results_json=excluded.results_json, cached_at=excluded.cached_at",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, query);
-    bind_str(g.st, 2, results_json);
-    sqlite3_bind_int64(g.st, 3, now_unix());
-    sqlite3_step(g.st);
+    static constexpr const char kSql[] =
+        "INSERT INTO slsk_search_cache(query, results_json, cached_at) "
+        "VALUES(?, ?, ?) ON CONFLICT(query) DO UPDATE SET "
+        "results_json=excluded.results_json, cached_at=excluded.cached_at";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, query);
+    bind_str(st, 2, results_json);
+    sqlite3_bind_int64(st, 3, now_unix());
+    sqlite3_step(st);
 }
 
 std::optional<Json> CacheDB::get_slsk_search_cache(const std::string& query) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "SELECT results_json, cached_at FROM slsk_search_cache WHERE query=?",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, query);
-    if (sqlite3_step(g.st) == SQLITE_ROW) {
+    static constexpr const char kSql[] =
+        "SELECT results_json, cached_at FROM slsk_search_cache WHERE query=?";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, query);
+    if (sqlite3_step(st) == SQLITE_ROW) {
         try {
-            Json j = Json::parse(col_str(g.st, 0));
+            Json j = Json::parse(col_str(st, 0));
             if (j.is_object()) {
-                j["cached_at"] = static_cast<int64_t>(sqlite3_column_int64(g.st, 1));
+                j["cached_at"] = static_cast<int64_t>(sqlite3_column_int64(st, 1));
                 return j;
             }
         } catch (...) {
@@ -1156,30 +1162,30 @@ std::optional<Json> CacheDB::get_slsk_search_cache(const std::string& query) {
 
 void CacheDB::upsert_slsk_user_shares(const std::string& username, const std::string& files_json) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "INSERT INTO slsk_user_shares_cache(username, files_json, cached_at) "
-                       "VALUES(?, ?, ?) ON CONFLICT(username) DO UPDATE SET "
-                       "files_json=excluded.files_json, cached_at=excluded.cached_at",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, username);
-    bind_str(g.st, 2, files_json);
-    sqlite3_bind_int64(g.st, 3, now_unix());
-    sqlite3_step(g.st);
+    static constexpr const char kSql[] =
+        "INSERT INTO slsk_user_shares_cache(username, files_json, cached_at) "
+        "VALUES(?, ?, ?) ON CONFLICT(username) DO UPDATE SET "
+        "files_json=excluded.files_json, cached_at=excluded.cached_at";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, username);
+    bind_str(st, 2, files_json);
+    sqlite3_bind_int64(st, 3, now_unix());
+    sqlite3_step(st);
 }
 
 std::optional<Json> CacheDB::get_slsk_user_shares(const std::string& username) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "SELECT files_json, cached_at FROM slsk_user_shares_cache WHERE username=?",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, username);
-    if (sqlite3_step(g.st) == SQLITE_ROW) {
+    static constexpr const char kSql[] =
+        "SELECT files_json, cached_at FROM slsk_user_shares_cache WHERE username=?";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, username);
+    if (sqlite3_step(st) == SQLITE_ROW) {
         try {
-            Json j = Json::parse(col_str(g.st, 0));
+            Json j = Json::parse(col_str(st, 0));
             if (j.is_object()) {
-                j["cached_at"] = static_cast<int64_t>(sqlite3_column_int64(g.st, 1));
+                j["cached_at"] = static_cast<int64_t>(sqlite3_column_int64(st, 1));
                 return j;
             }
         } catch (...) {
@@ -1270,18 +1276,18 @@ bool CacheDB::is_rss_seen(const std::string& feed_url, const std::string& guid) 
 void CacheDB::mark_rss_seen(const std::string& feed_url, const std::string& guid,
                             const std::string& title, const std::string& link, int64_t task_id) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "INSERT OR IGNORE INTO rss_seen(feed_url, item_guid, title, link, task_id, seen_at) "
-                       "VALUES(?, ?, ?, ?, ?, ?)",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, feed_url);
-    bind_str(g.st, 2, guid);
-    bind_str(g.st, 3, title);
-    bind_str(g.st, 4, link);
-    sqlite3_bind_int64(g.st, 5, task_id);
-    sqlite3_bind_int64(g.st, 6, now_unix());
-    sqlite3_step(g.st);
+    static constexpr const char kSql[] =
+        "INSERT OR IGNORE INTO rss_seen(feed_url, item_guid, title, link, task_id, seen_at) "
+        "VALUES(?, ?, ?, ?, ?, ?)";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, feed_url);
+    bind_str(st, 2, guid);
+    bind_str(st, 3, title);
+    bind_str(st, 4, link);
+    sqlite3_bind_int64(st, 5, task_id);
+    sqlite3_bind_int64(st, 6, now_unix());
+    sqlite3_step(st);
 }
 
 bool CacheDB::is_watch_seen(const std::string& path, int64_t mtime, int64_t size) {
@@ -1298,41 +1304,54 @@ bool CacheDB::is_watch_seen(const std::string& path, int64_t mtime, int64_t size
 
 void CacheDB::mark_watch_seen(const std::string& path, int64_t mtime, int64_t size, int64_t task_id) {
     std::lock_guard<std::mutex> lk(mu_);
-    StmtGuard g;
-    sqlite3_prepare_v2(db_,
-                       "INSERT INTO watch_seen(file_path, mtime, file_size, task_id, seen_at) VALUES(?, ?, ?, ?, ?) "
-                       "ON CONFLICT(file_path) DO UPDATE SET mtime=excluded.mtime, file_size=excluded.file_size, "
-                       "task_id=excluded.task_id, seen_at=excluded.seen_at",
-                       -1, &g.st, nullptr);
-    bind_str(g.st, 1, path);
-    sqlite3_bind_int64(g.st, 2, mtime);
-    sqlite3_bind_int64(g.st, 3, size);
-    sqlite3_bind_int64(g.st, 4, task_id);
-    sqlite3_bind_int64(g.st, 5, now_unix());
-    sqlite3_step(g.st);
+    static constexpr const char kSql[] =
+        "INSERT INTO watch_seen(file_path, mtime, file_size, task_id, seen_at) VALUES(?, ?, ?, ?, ?) "
+        "ON CONFLICT(file_path) DO UPDATE SET mtime=excluded.mtime, file_size=excluded.file_size, "
+        "task_id=excluded.task_id, seen_at=excluded.seen_at";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
+    bind_str(st, 1, path);
+    sqlite3_bind_int64(st, 2, mtime);
+    sqlite3_bind_int64(st, 3, size);
+    sqlite3_bind_int64(st, 4, task_id);
+    sqlite3_bind_int64(st, 5, now_unix());
+    sqlite3_step(st);
 }
 
 Json CacheDB::get_cache_stats() {
     std::lock_guard<std::mutex> lk(mu_);
-    auto count_table = [&](const char* tbl) -> int64_t {
-        StmtGuard g;
-        std::string sql = std::string("SELECT COUNT(*) FROM ") + tbl;
-        sqlite3_prepare_v2(db_, sql.c_str(), -1, &g.st, nullptr);
-        if (sqlite3_step(g.st) == SQLITE_ROW) return sqlite3_column_int64(g.st, 0);
-        return 0;
-    };
+    static constexpr const char kSql[] = R"SQL(
+        SELECT
+            (SELECT COUNT(*) FROM tasks),
+            (SELECT COUNT(*) FROM torrent_meta_cache),
+            (SELECT COUNT(*) FROM discovered_peers),
+            (SELECT COUNT(*) FROM trackers),
+            (SELECT COUNT(*) FROM url_meta_cache),
+            (SELECT COUNT(*) FROM host_capabilities),
+            (SELECT COUNT(*) FROM stream_meta_cache),
+            (SELECT COUNT(*) FROM ytdlp_meta_cache),
+            (SELECT COUNT(*) FROM slsk_peers),
+            (SELECT COUNT(*) FROM slsk_search_cache),
+            (SELECT COUNT(*) FROM slsk_user_shares_cache)
+    )SQL";
+    sqlite3_stmt* st = cached_stmt(kSql);
+    CachedStmtReset reset(st);
     Json j = Json::object();
-    j["tasks"] = count_table("tasks");
-    j["torrents_cached"] = count_table("torrent_meta_cache");
-    j["peers_cached"] = count_table("discovered_peers");
-    j["trackers_cached"] = count_table("trackers");
-    j["urls_cached"] = count_table("url_meta_cache");
-    j["hosts_cached"] = count_table("host_capabilities");
-    j["streams_cached"] = count_table("stream_meta_cache");
-    j["ytdlp_cached"] = count_table("ytdlp_meta_cache");
-    j["slsk_peers"] = count_table("slsk_peers");
-    j["slsk_searches_cached"] = count_table("slsk_search_cache");
-    j["slsk_shares_cached"] = count_table("slsk_user_shares_cache");
+    bool ok = (sqlite3_step(st) == SQLITE_ROW);
+    auto col_i64 = [&](int col) -> int64_t {
+        return ok ? static_cast<int64_t>(sqlite3_column_int64(st, col)) : int64_t(0);
+    };
+    j["tasks"] = col_i64(0);
+    j["torrents_cached"] = col_i64(1);
+    j["peers_cached"] = col_i64(2);
+    j["trackers_cached"] = col_i64(3);
+    j["urls_cached"] = col_i64(4);
+    j["hosts_cached"] = col_i64(5);
+    j["streams_cached"] = col_i64(6);
+    j["ytdlp_cached"] = col_i64(7);
+    j["slsk_peers"] = col_i64(8);
+    j["slsk_searches_cached"] = col_i64(9);
+    j["slsk_shares_cached"] = col_i64(10);
     return j;
 }
 

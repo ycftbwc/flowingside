@@ -4,15 +4,22 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <openssl/crypto.h>
+#if defined(__linux__)
+#include <sys/epoll.h>
+#else
 #include <poll.h>
+#endif
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace fs_app {
@@ -42,49 +49,129 @@ std::string_view http_reason(int code) {
     }
 }
 
+size_t format_usize(char* out, size_t v) {
+    auto [ptr, ec] = std::to_chars(out, out + 32, v);
+    return (ec == std::errc{}) ? static_cast<size_t>(ptr - out) : 0;
+}
+
+size_t format_int(char* out, int v) {
+    auto [ptr, ec] = std::to_chars(out, out + 16, v);
+    return (ec == std::errc{}) ? static_cast<size_t>(ptr - out) : 0;
+}
+
 void append_usize(std::string& out, size_t v) {
     char buf[32];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-    if (ec == std::errc{}) out.append(buf, static_cast<size_t>(ptr - buf));
+    out.append(buf, format_usize(buf, v));
 }
 
 void append_int(std::string& out, int v) {
     char buf[16];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-    if (ec == std::errc{}) out.append(buf, static_cast<size_t>(ptr - buf));
+    out.append(buf, format_int(buf, v));
 }
 
-std::string build_http_response_bytes(const HttpResponse& resp, bool keep_alive) {
-    std::string res;
-    res.reserve(resp.body.size() + 256);
-    res.append("HTTP/1.1 ", 9);
-    append_int(res, resp.status_code);
-    res.push_back(' ');
-    res.append(http_reason(resp.status_code));
-    res.append("\r\n", 2);
-    if (!resp.body.empty() || resp.status_code != 204) {
-        res.append("Content-Type: ", 14);
-        res.append(resp.content_type);
-        res.append("\r\n", 2);
+std::string_view format_http_headers(const HttpResponse& resp, bool keep_alive,
+                                     char* stack_buf, size_t stack_cap, std::string& overflow) {
+    auto append_raw = [&](const char* p, size_t n, size_t& pos) -> bool {
+        if (pos + n <= stack_cap) {
+            std::memcpy(stack_buf + pos, p, n);
+            pos += n;
+            return true;
+        }
+        return false;
+    };
+
+    if (resp.extra_headers.empty()) {
+        size_t pos = 0;
+        char num[32];
+        bool fits = append_raw("HTTP/1.1 ", 9, pos);
+        size_t nl = format_int(num, resp.status_code);
+        fits = fits && append_raw(num, nl, pos);
+        fits = fits && append_raw(" ", 1, pos);
+        std::string_view reason = http_reason(resp.status_code);
+        fits = fits && append_raw(reason.data(), reason.size(), pos);
+        fits = fits && append_raw("\r\n", 2, pos);
+        if (!resp.body.empty() || resp.status_code != 204) {
+            std::string_view ct = resp.content_type.empty() ? std::string_view("application/json")
+                                                            : std::string_view(resp.content_type);
+            fits = fits && append_raw("Content-Type: ", 14, pos);
+            fits = fits && append_raw(ct.data(), ct.size(), pos);
+            fits = fits && append_raw("\r\n", 2, pos);
+        }
+        fits = fits && append_raw("Content-Length: ", 16, pos);
+        nl = format_usize(num, resp.body.size());
+        fits = fits && append_raw(num, nl, pos);
+        static constexpr char kCors[] =
+            "\r\nAccess-Control-Allow-Origin: *\r\n"
+            "Access-Control-Expose-Headers: X-Transmission-Session-Id\r\n";
+        fits = fits && append_raw(kCors, sizeof(kCors) - 1, pos);
+        if (keep_alive) {
+            static constexpr char kKa[] = "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=1000\r\n\r\n";
+            fits = fits && append_raw(kKa, sizeof(kKa) - 1, pos);
+        } else {
+            static constexpr char kCl[] = "Connection: close\r\n\r\n";
+            fits = fits && append_raw(kCl, sizeof(kCl) - 1, pos);
+        }
+        if (fits) return std::string_view(stack_buf, pos);
     }
-    res.append("Content-Length: ", 16);
-    append_usize(res, resp.body.size());
-    res.append("\r\nAccess-Control-Allow-Origin: *\r\n"
-               "Access-Control-Expose-Headers: X-Transmission-Session-Id\r\n");
+
+    overflow.clear();
+    overflow.reserve(256);
+    overflow.append("HTTP/1.1 ", 9);
+    append_int(overflow, resp.status_code);
+    overflow.push_back(' ');
+    overflow.append(http_reason(resp.status_code));
+    overflow.append("\r\n", 2);
+    if (!resp.body.empty() || resp.status_code != 204) {
+        std::string_view ct = resp.content_type.empty() ? std::string_view("application/json")
+                                                        : std::string_view(resp.content_type);
+        overflow.append("Content-Type: ", 14);
+        overflow.append(ct);
+        overflow.append("\r\n", 2);
+    }
+    overflow.append("Content-Length: ", 16);
+    append_usize(overflow, resp.body.size());
+    overflow.append("\r\nAccess-Control-Allow-Origin: *\r\n"
+                    "Access-Control-Expose-Headers: X-Transmission-Session-Id\r\n");
     if (keep_alive) {
-        res.append("Connection: keep-alive\r\nKeep-Alive: timeout=30, max=1000\r\n");
+        overflow.append("Connection: keep-alive\r\nKeep-Alive: timeout=30, max=1000\r\n");
     } else {
-        res.append("Connection: close\r\n");
+        overflow.append("Connection: close\r\n");
     }
     for (const auto& [k, v] : resp.extra_headers) {
-        res.append(k);
-        res.append(": ", 2);
-        res.append(v);
-        res.append("\r\n", 2);
+        overflow.append(k);
+        overflow.append(": ", 2);
+        overflow.append(v);
+        overflow.append("\r\n", 2);
     }
-    res.append("\r\n", 2);
-    res.append(resp.body);
-    return res;
+    overflow.append("\r\n", 2);
+    return std::string_view(overflow);
+}
+
+std::string_view trim_sv(std::string_view s) {
+    size_t a = 0;
+    size_t b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+bool contains_icase(std::string_view hay, std::string_view needle) {
+    if (needle.empty()) return true;
+    if (hay.size() < needle.size()) return false;
+    auto low = [](unsigned char c) -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+    };
+    const size_t limit = hay.size() - needle.size();
+    for (size_t i = 0; i <= limit; ++i) {
+        size_t j = 0;
+        while (j < needle.size() &&
+               low(static_cast<unsigned char>(hay[i + j])) ==
+                   low(static_cast<unsigned char>(needle[j]))) {
+            ++j;
+        }
+        if (j == needle.size()) return true;
+    }
+    return false;
 }
 
 bool parse_request_head(std::string_view head,
@@ -92,7 +179,9 @@ bool parse_request_head(std::string_view head,
                         std::string& path,
                         std::string& query,
                         std::string& proto,
-                        std::map<std::string, std::string>& hdrs) {
+                        FlatHeaderMap& hdrs,
+                        std::string& tmp_k,
+                        std::string& tmp_v) {
     size_t line_end = head.find("\r\n");
     std::string_view req_line = (line_end == std::string_view::npos) ? head : head.substr(0, line_end);
     size_t sp1 = req_line.find(' ');
@@ -115,9 +204,10 @@ bool parse_request_head(std::string_view head,
     while (pos < head.size()) {
         size_t next = head.find("\r\n", pos);
         std::string_view hline = (next == std::string_view::npos) ? head.substr(pos) : head.substr(pos, next - pos);
-        std::string k, v;
-        if (parse_http_header_line(hline, k, v)) {
-            hdrs[std::move(k)] = std::move(v);
+        tmp_k.clear();
+        tmp_v.clear();
+        if (parse_http_header_line(hline, tmp_k, tmp_v)) {
+            hdrs.set(tmp_k, tmp_v);
         }
         if (next == std::string_view::npos) break;
         pos = next + 2;
@@ -125,12 +215,11 @@ bool parse_request_head(std::string_view head,
     return true;
 }
 
-bool wants_keep_alive(const std::string& proto, const std::map<std::string, std::string>& hdrs) {
+bool wants_keep_alive(const std::string& proto, const FlatHeaderMap& hdrs) {
     auto it = hdrs.find("connection");
     if (it != hdrs.end()) {
-        std::string val = to_lower(it->second);
-        if (val.find("close") != std::string::npos) return false;
-        if (val.find("keep-alive") != std::string::npos) return true;
+        if (contains_icase(it->second, "close")) return false;
+        if (contains_icase(it->second, "keep-alive")) return true;
     }
     return proto != "HTTP/1.0";
 }
@@ -305,6 +394,9 @@ void RemoteApi::serve_loop() {
         bool sent_continue = false;
         int req_count = 0;
         int64_t last_active_ms = 0;
+#if defined(__linux__)
+        uint32_t ep_mask = 0;
+#endif
 
         size_t in_avail() const { return in_buf.size() - in_off; }
         std::string_view in_view() const { return std::string_view(in_buf.data() + in_off, in_avail()); }
@@ -319,13 +411,99 @@ void RemoteApi::serve_loop() {
             }
         }
     };
-    std::map<int, Conn> conns;
-    std::vector<pollfd> pfds;
+    std::unordered_map<int, Conn> conns;
     std::vector<int> idle_close;
+    HttpRequest reused_req;
+    reused_req.headers.reserve(16);
+    std::string reused_proto;
+    std::string tmp_k;
+    std::string tmp_v;
+    char hdr_stack[1536];
+    std::string hdr_overflow;
+
+#if defined(__linux__)
+    int epfd = ::epoll_create1(EPOLL_CLOEXEC);
+    auto ep_add = [&](int fd, uint32_t ev) {
+        if (epfd < 0) return;
+        epoll_event ee {};
+        ee.events = ev;
+        ee.data.fd = fd;
+        ::epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ee);
+    };
+    auto ep_sync = [&](int fd, Conn& c) {
+        if (epfd < 0) return;
+        uint32_t want = static_cast<uint32_t>((c.want_write ? EPOLLOUT : EPOLLIN) | EPOLLERR | EPOLLHUP);
+        if (want == c.ep_mask) return;
+        epoll_event ee {};
+        ee.events = want;
+        ee.data.fd = fd;
+        if (c.ep_mask == 0) ::epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ee);
+        else ::epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ee);
+        c.ep_mask = want;
+    };
+    ep_add(listen_fd_, EPOLLIN);
+    ep_add(wake_pipe_[0], EPOLLIN);
+    std::vector<epoll_event> events(64);
+#else
+    std::vector<pollfd> pfds;
+#endif
 
     auto close_conn = [&](int fd) {
+#if defined(__linux__)
+        if (epfd >= 0) ::epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
+#endif
         ::close(fd);
         conns.erase(fd);
+    };
+
+    auto send_response_fast = [&](int fd, Conn& c, const HttpResponse& resp, bool keep) {
+        std::string_view hdr = format_http_headers(resp, keep, hdr_stack, sizeof(hdr_stack), hdr_overflow);
+        size_t total = hdr.size() + resp.body.size();
+        ssize_t sent = 0;
+        if (hdr.data() == hdr_stack && total <= sizeof(hdr_stack)) {
+            if (!resp.body.empty()) {
+                std::memcpy(hdr_stack + hdr.size(), resp.body.data(), resp.body.size());
+            }
+            sent = safe_send(fd, hdr_stack, total);
+        } else {
+            struct iovec iov[2];
+            int iovcnt = 1;
+            iov[0].iov_base = const_cast<char*>(hdr.data());
+            iov[0].iov_len = hdr.size();
+            if (!resp.body.empty()) {
+                iov[1].iov_base = const_cast<char*>(resp.body.data());
+                iov[1].iov_len = resp.body.size();
+                iovcnt = 2;
+            }
+            sent = ::writev(fd, iov, iovcnt);
+        }
+        if (sent == static_cast<ssize_t>(total)) {
+            c.out_buf.clear();
+            c.out_off = 0;
+            c.want_write = false;
+            c.keep_alive = keep;
+            return;
+        }
+        size_t written = (sent > 0) ? static_cast<size_t>(sent) : 0;
+        if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            c.keep_alive = false;
+            c.out_buf.clear();
+            c.out_off = 0;
+            c.want_write = false;
+            return;
+        }
+        c.out_buf.clear();
+        c.out_buf.reserve(total - written);
+        if (written < hdr.size()) {
+            c.out_buf.append(hdr.data() + written, hdr.size() - written);
+            if (!resp.body.empty()) c.out_buf.append(resp.body.data(), resp.body.size());
+        } else {
+            size_t boff = written - hdr.size();
+            if (boff < resp.body.size()) c.out_buf.append(resp.body.data() + boff, resp.body.size() - boff);
+        }
+        c.out_off = 0;
+        c.keep_alive = keep;
+        c.want_write = true;
     };
 
     auto try_process_request = [&](int fd, Conn& c, bool eof_or_err) -> bool {
@@ -334,47 +512,45 @@ void RemoteApi::serve_loop() {
             HttpResponse resp;
             resp.status_code = 413;
             resp.body = R"({"error":"Payload too large"})";
-            c.keep_alive = false;
-            c.out_buf = build_http_response_bytes(resp, false);
-            c.out_off = 0;
-            c.want_write = true;
-            return true;
+            send_response_fast(fd, c, resp, false);
+            return c.want_write;
         }
         size_t hdr_end = view.find("\r\n\r\n");
         if (hdr_end == std::string_view::npos) {
-            if (eof_or_err) return false;
-            return true;
+            return !eof_or_err;
         }
 
-        std::string method, path, query, proto;
-        std::map<std::string, std::string> hdrs;
-        if (!parse_request_head(view.substr(0, hdr_end), method, path, query, proto, hdrs)) {
+        reused_req.method.clear();
+        reused_req.path.clear();
+        reused_req.query.clear();
+        reused_req.headers.clear();
+        reused_req.raw_body.clear();
+        reused_req.http_authed = false;
+        reused_proto.clear();
+        if (!parse_request_head(view.substr(0, hdr_end), reused_req.method, reused_req.path,
+                                reused_req.query, reused_proto, reused_req.headers, tmp_k, tmp_v)) {
             HttpResponse resp;
             resp.status_code = 400;
             resp.body = R"({"error":"Malformed HTTP request"})";
-            c.keep_alive = false;
-            c.out_buf = build_http_response_bytes(resp, false);
-            c.out_off = 0;
-            c.want_write = true;
-            return true;
+            send_response_fast(fd, c, resp, false);
+            return c.want_write;
         }
 
         bool is_chunked = false;
-        if (auto te = hdrs.find("transfer-encoding"); te != hdrs.end()) {
-            is_chunked = to_lower(te->second).find("chunked") != std::string::npos;
+        if (auto te = reused_req.headers.find("transfer-encoding"); te != reused_req.headers.end()) {
+            is_chunked = contains_icase(te->second, "chunked");
         }
 
         bool body_ready = false;
         bool body_too_large = false;
         bool bad_chunked = false;
         size_t req_wire_len = 0;
-        std::string body_str;
         std::string_view raw_after_hdrs = view.substr(hdr_end + 4);
 
         if (is_chunked) {
             bool incomplete = false;
             size_t consumed = 0;
-            if (decode_http_chunked(raw_after_hdrs, body_str, incomplete, &consumed)) {
+            if (decode_http_chunked(raw_after_hdrs, reused_req.raw_body, incomplete, &consumed)) {
                 body_ready = true;
                 req_wire_len = hdr_end + 4 + consumed;
             } else if (!incomplete) {
@@ -382,8 +558,8 @@ void RemoteApi::serve_loop() {
             }
         } else {
             size_t content_len = 0;
-            if (auto cl = hdrs.find("content-length"); cl != hdrs.end()) {
-                std::string cls = trim(cl->second);
+            if (auto cl = reused_req.headers.find("content-length"); cl != reused_req.headers.end()) {
+                std::string_view cls = trim_sv(cl->second);
                 size_t parsed = 0;
                 auto [p, ec] = std::from_chars(cls.data(), cls.data() + cls.size(), parsed);
                 if (ec == std::errc{} && p == cls.data() + cls.size()) content_len = parsed;
@@ -391,16 +567,16 @@ void RemoteApi::serve_loop() {
             if (content_len > kMaxRequestBodyBytes) {
                 body_too_large = true;
             } else if (raw_after_hdrs.size() >= content_len) {
-                body_str.assign(raw_after_hdrs.data(), content_len);
+                reused_req.raw_body.assign(raw_after_hdrs.data(), content_len);
                 body_ready = true;
                 req_wire_len = hdr_end + 4 + content_len;
             }
         }
 
         if (!body_ready && !body_too_large && !bad_chunked) {
-            auto exp = hdrs.find("expect");
-            if (!c.sent_continue && exp != hdrs.end() &&
-                to_lower(exp->second).find("100-continue") != std::string::npos) {
+            auto exp = reused_req.headers.find("expect");
+            if (!c.sent_continue && exp != reused_req.headers.end() &&
+                contains_icase(exp->second, "100-continue")) {
                 static constexpr char kCont[] = "HTTP/1.1 100 Continue\r\n\r\n";
                 ssize_t ign = safe_send(fd, kCont, sizeof(kCont) - 1);
                 (void)ign;
@@ -410,10 +586,10 @@ void RemoteApi::serve_loop() {
         }
 
         HttpResponse resp;
-        bool is_aria2 = (path == "/jsonrpc" || path == "/jsonrpc/" || path == "/rpc");
-        bool is_tr = (path == "/transmission/rpc" || path == "/transmission/rpc/");
+        bool is_aria2 = (reused_req.path == "/jsonrpc" || reused_req.path == "/jsonrpc/" || reused_req.path == "/rpc");
+        bool is_tr = (reused_req.path == "/transmission/rpc" || reused_req.path == "/transmission/rpc/");
         bool keep = !body_too_large && !bad_chunked && !eof_or_err &&
-                    (c.req_count + 1 < kKeepAliveMaxReqs) && wants_keep_alive(proto, hdrs);
+                    (c.req_count + 1 < kKeepAliveMaxReqs) && wants_keep_alive(reused_proto, reused_req.headers);
 
         if (body_too_large) {
             resp.status_code = 413;
@@ -421,14 +597,14 @@ void RemoteApi::serve_loop() {
         } else if (bad_chunked) {
             resp.status_code = 400;
             resp.body = R"({"error":"Invalid chunked encoding"})";
-        } else if (method == "OPTIONS") {
+        } else if (reused_req.method == "OPTIONS") {
             resp.status_code = 204;
             resp.extra_headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS";
             resp.extra_headers["Access-Control-Allow-Headers"] =
                 "Authorization, Content-Type, X-Transmission-Session-Id";
         } else {
             bool authed = false;
-            if (auto ah = hdrs.find("authorization"); ah != hdrs.end()) {
+            if (auto ah = reused_req.headers.find("authorization"); ah != reused_req.headers.end()) {
                 authed = check_auth(ah->second);
             }
 
@@ -439,22 +615,16 @@ void RemoteApi::serve_loop() {
                     is_tr ? R"(Basic realm="flowingside")"
                           : R"(Bearer realm="flowingside", Basic realm="flowingside")";
             } else if (is_tr &&
-                       (!hdrs.contains("x-transmission-session-id") ||
-                        hdrs["x-transmission-session-id"] != session_id_)) {
+                       (!reused_req.headers.contains("x-transmission-session-id") ||
+                        reused_req.headers["x-transmission-session-id"] != session_id_)) {
                 resp.status_code = 409;
                 resp.content_type = "text/html; charset=UTF-8";
                 resp.extra_headers["X-Transmission-Session-Id"] = session_id_;
                 resp.body = "<h1>409: Conflict</h1><p>X-Transmission-Session-Id: " +
                             session_id_ + "</p>";
             } else {
-                HttpRequest req;
-                req.method = std::move(method);
-                req.path = std::move(path);
-                req.query = std::move(query);
-                req.headers = std::move(hdrs);
-                req.raw_body = std::move(body_str);
-                req.http_authed = authed;
-                resp = dispatch_(req);
+                reused_req.http_authed = authed;
+                resp = dispatch_(reused_req);
                 if (is_tr) {
                     resp.extra_headers["X-Transmission-Session-Id"] = session_id_;
                 }
@@ -463,16 +633,135 @@ void RemoteApi::serve_loop() {
 
         if (req_wire_len > 0) c.consume_in(req_wire_len);
         c.sent_continue = false;
-        c.keep_alive = keep;
         ++c.req_count;
-        c.out_buf = build_http_response_bytes(resp, keep);
-        c.out_off = 0;
-        c.want_write = true;
+        send_response_fast(fd, c, resp, keep);
+        if (!c.want_write && !c.keep_alive) return false;
         return true;
     };
 
-    char recv_buf[16384];
+    auto handle_conn_io = [&](int fd, bool ev_in, bool ev_out, bool ev_err_hup, int64_t now) {
+        auto it = conns.find(fd);
+        if (it == conns.end()) return;
+        Conn& c = it->second;
+
+        if (ev_err_hup && !ev_in && !c.want_write) {
+            close_conn(fd);
+            return;
+        }
+        if (ev_in && !c.want_write) {
+            char recv_buf[16384];
+            bool eof_or_err = false;
+            while (true) {
+                ssize_t n = ::recv(fd, recv_buf, sizeof(recv_buf), 0);
+                if (n > 0) {
+                    c.in_buf.append(recv_buf, static_cast<size_t>(n));
+                    c.last_active_ms = now;
+                    if (c.in_avail() > kMaxRequestBodyBytes + 65536) break;
+                } else if (n == 0) {
+                    eof_or_err = true;
+                    break;
+                } else {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) eof_or_err = true;
+                    break;
+                }
+            }
+            while (true) {
+                const size_t before = c.in_avail();
+                if (!try_process_request(fd, c, eof_or_err)) {
+                    close_conn(fd);
+                    return;
+                }
+                if (c.want_write || c.in_avail() == 0 || c.in_avail() == before ||
+                    c.in_view().find("\r\n\r\n") == std::string_view::npos) {
+                    break;
+                }
+            }
+        }
+        if (auto wit = conns.find(fd); wit != conns.end() && wit->second.want_write && (ev_out || wit->second.out_off == 0)) {
+            Conn& wc = wit->second;
+            bool fatal_err = false;
+            while (wc.out_off < wc.out_buf.size()) {
+                ssize_t w = safe_send(fd, wc.out_buf.data() + wc.out_off, wc.out_buf.size() - wc.out_off);
+                if (w > 0) {
+                    wc.out_off += static_cast<size_t>(w);
+                    wc.last_active_ms = now;
+                } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                    break;
+                } else {
+                    fatal_err = true;
+                    break;
+                }
+            }
+            if (fatal_err) {
+                close_conn(fd);
+                return;
+            }
+            if (wc.out_off >= wc.out_buf.size()) {
+                wc.out_buf.clear();
+                wc.out_off = 0;
+                wc.want_write = false;
+                if (!wc.keep_alive) {
+                    close_conn(fd);
+                    return;
+                }
+                while (wc.in_avail() > 0 && wc.in_view().find("\r\n\r\n") != std::string_view::npos) {
+                    const size_t before = wc.in_avail();
+                    if (!try_process_request(fd, wc, false)) {
+                        close_conn(fd);
+                        return;
+                    }
+                    if (wc.want_write || wc.in_avail() == before) break;
+                }
+            }
+        }
+#if defined(__linux__)
+        if (auto sit = conns.find(fd); sit != conns.end()) ep_sync(fd, sit->second);
+#endif
+    };
+
+    int64_t last_idle_check_ms = now_ms();
     while (running_.load()) {
+#if defined(__linux__)
+        if (epfd >= 0) {
+            int n = ::epoll_wait(epfd, events.data(), static_cast<int>(events.size()), 500);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            int64_t now = now_ms();
+            for (int i = 0; i < n; ++i) {
+                int fd = events[i].data.fd;
+                uint32_t ev = events[i].events;
+                if (fd == wake_pipe_[0]) {
+                    char drain[64];
+                    while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
+                } else if (fd == listen_fd_) {
+                    while (true) {
+                        int cfd = ::accept(listen_fd_, nullptr, nullptr);
+                        if (cfd < 0) break;
+                        set_nonblock_cloexec(cfd);
+                        tune_tcp_socket(cfd);
+                        Conn nc;
+                        nc.last_active_ms = now;
+                        auto [ins, _] = conns.emplace(cfd, std::move(nc));
+                        ep_sync(cfd, ins->second);
+                    }
+                } else {
+                    handle_conn_io(fd, (ev & EPOLLIN) != 0, (ev & EPOLLOUT) != 0,
+                                   (ev & (EPOLLERR | EPOLLHUP)) != 0, now);
+                }
+            }
+            if (now - last_idle_check_ms >= 1000) {
+                last_idle_check_ms = now;
+                idle_close.clear();
+                for (const auto& [fd, c] : conns) {
+                    if (now - c.last_active_ms >= kKeepAliveIdleMs) idle_close.push_back(fd);
+                }
+                for (int fd : idle_close) close_conn(fd);
+            }
+            continue;
+        }
+#else
         pfds.clear();
         pfds.reserve(2 + conns.size());
         pfds.push_back({listen_fd_, POLLIN, 0});
@@ -493,7 +782,6 @@ void RemoteApi::serve_loop() {
                 char drain[64];
                 while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
             }
-
             if (pfds[0].revents & POLLIN) {
                 while (true) {
                     int cfd = ::accept(listen_fd_, nullptr, nullptr);
@@ -502,90 +790,31 @@ void RemoteApi::serve_loop() {
                     tune_tcp_socket(cfd);
                     Conn nc;
                     nc.last_active_ms = now;
-                    conns[cfd] = std::move(nc);
+                    conns.emplace(cfd, std::move(nc));
                 }
             }
-
             for (size_t i = 2; i < pfds.size(); ++i) {
-                int fd = pfds[i].fd;
                 short rev = pfds[i].revents;
                 if (rev == 0) continue;
-
-                auto it = conns.find(fd);
-                if (it == conns.end()) continue;
-                Conn& c = it->second;
-
-                if (rev & (POLLERR | POLLNVAL)) {
-                    close_conn(fd);
-                    continue;
-                }
-                if ((rev & POLLHUP) && !(rev & POLLIN) && !c.want_write) {
-                    close_conn(fd);
-                    continue;
-                }
-                if ((rev & POLLIN) && !c.want_write) {
-                    bool eof_or_err = false;
-                    while (true) {
-                        ssize_t n = ::recv(fd, recv_buf, sizeof(recv_buf), 0);
-                        if (n > 0) {
-                            c.in_buf.append(recv_buf, static_cast<size_t>(n));
-                            c.last_active_ms = now;
-                            if (c.in_avail() > kMaxRequestBodyBytes + 65536) break;
-                        } else if (n == 0) {
-                            eof_or_err = true;
-                            break;
-                        } else {
-                            if (errno != EAGAIN && errno != EWOULDBLOCK) eof_or_err = true;
-                            break;
-                        }
-                    }
-                    if (!try_process_request(fd, c, eof_or_err)) {
-                        close_conn(fd);
-                        continue;
-                    }
-                }
-                if (auto wit = conns.find(fd); wit != conns.end() && wit->second.want_write) {
-                    Conn& wc = wit->second;
-                    bool fatal_err = false;
-                    while (wc.out_off < wc.out_buf.size()) {
-                        ssize_t w = safe_send(fd, wc.out_buf.data() + wc.out_off, wc.out_buf.size() - wc.out_off);
-                        if (w > 0) {
-                            wc.out_off += static_cast<size_t>(w);
-                            wc.last_active_ms = now;
-                        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-                            break;
-                        } else {
-                            fatal_err = true;
-                            break;
-                        }
-                    }
-                    if (fatal_err) {
-                        close_conn(fd);
-                    } else if (wc.out_off >= wc.out_buf.size()) {
-                        wc.out_buf.clear();
-                        wc.out_off = 0;
-                        wc.want_write = false;
-                        if (!wc.keep_alive) {
-                            close_conn(fd);
-                        } else if (wc.in_avail() > 0) {
-                            if (!try_process_request(fd, wc, false)) {
-                                close_conn(fd);
-                            }
-                        }
-                    }
-                }
+                handle_conn_io(pfds[i].fd, (rev & POLLIN) != 0, (rev & POLLOUT) != 0,
+                               (rev & (POLLERR | POLLNVAL | POLLHUP)) != 0, now);
             }
         }
 
-        idle_close.clear();
-        for (const auto& [fd, c] : conns) {
-            if (now - c.last_active_ms >= kKeepAliveIdleMs) {
-                idle_close.push_back(fd);
+        if (now - last_idle_check_ms >= 1000) {
+            last_idle_check_ms = now;
+            idle_close.clear();
+            for (const auto& [fd, c] : conns) {
+                if (now - c.last_active_ms >= kKeepAliveIdleMs) idle_close.push_back(fd);
             }
+            for (int fd : idle_close) close_conn(fd);
         }
-        for (int fd : idle_close) close_conn(fd);
+#endif
     }
     for (auto& [fd, _] : conns) ::close(fd);
+#if defined(__linux__)
+    if (epfd >= 0) ::close(epfd);
+#endif
 }
 
 }  // namespace fs_app

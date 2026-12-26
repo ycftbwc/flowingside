@@ -7,10 +7,27 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace fs_app {
+
+enum TorrentDetailFlags : uint32_t {
+    kTdSummary  = 0,
+    kTdPeers    = 1u << 0,
+    kTdTrackers = 1u << 1,
+    kTdFiles    = 1u << 2,
+    kTdMeta     = 1u << 3,
+    kTdAll      = 0xFu,
+};
+
+struct TorrentSummary {
+    std::string info_hash;
+    double upload_speed_bps = 0.0;
+    int peers = 0;
+    int seeds = 0;
+};
 
 struct TorrentStatusUpdate {
     int64_t task_id = 0;
@@ -54,7 +71,9 @@ public:
     bool add_tracker_to_task(int64_t task_id, const std::string& tracker_url);
     bool reannounce_task(int64_t task_id);
     bool verify_task(int64_t task_id);
-    Json get_task_details(int64_t task_id, const std::string& source_fallback) const;
+    std::optional<TorrentSummary> get_task_summary(int64_t task_id) const;
+    Json get_task_details(int64_t task_id, const std::string& source_fallback,
+                          uint32_t flags = kTdAll) const;
 
     // Probe metadata for `flowingside info` (uses cache first; fetches magnet metadata if needed)
     Json probe_torrent(const std::string& source, int timeout_ms = 12000);

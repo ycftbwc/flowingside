@@ -34,6 +34,8 @@ public:
 
     const std::vector<uint8_t>& bytes() const { return buf_; }
     std::vector<uint8_t> take() { return std::move(buf_); }
+    void reserve(size_t n) { buf_.reserve(n); }
+    void clear() { buf_.clear(); }
 
 private:
     std::vector<uint8_t> buf_;

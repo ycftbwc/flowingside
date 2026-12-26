@@ -6,20 +6,27 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#if defined(__linux__)
+#include <sys/epoll.h>
+#else
 #include <poll.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 #include <zlib.h>
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -34,7 +41,6 @@ constexpr uint32_t kSlskMajorVersion = 177;
 constexpr uint32_t kSlskMinorVersion = 130;
 constexpr int64_t kCacheTtlSeconds = 600;
 constexpr size_t kMaxFrameBytes = 64ULL * 1024 * 1024;
-constexpr size_t kMaxParallelFiles = 4;
 
 // Server message codes
 constexpr uint32_t kSrvLogin = 1;
@@ -113,23 +119,89 @@ std::string normalize_slsk_path(std::string_view p) {
     return out;
 }
 
-void write_file_entry(SlskWriter& w, const SlskFileEntry& f) {
+template <typename Writer>
+void write_file_entry_to(Writer& w, const SlskFileEntry& f) {
     w.u8(1);
     w.str(f.path);
     w.u64(f.size);
     w.str(f.ext);
-    std::vector<std::pair<uint32_t, uint32_t>> attrs;
-    if (f.bitrate > 0) attrs.emplace_back(0u, f.bitrate);
-    if (f.duration > 0) attrs.emplace_back(1u, f.duration);
-    if (f.vbr > 0) attrs.emplace_back(2u, f.vbr);
-    if (f.sample_rate > 0) attrs.emplace_back(4u, f.sample_rate);
-    if (f.bit_depth > 0) attrs.emplace_back(5u, f.bit_depth);
-    w.u32(static_cast<uint32_t>(attrs.size()));
-    for (const auto& [k, v] : attrs) {
-        w.u32(k);
-        w.u32(v);
+    std::pair<uint32_t, uint32_t> attrs[5];
+    size_t n_attrs = 0;
+    if (f.bitrate > 0) attrs[n_attrs++] = {0u, f.bitrate};
+    if (f.duration > 0) attrs[n_attrs++] = {1u, f.duration};
+    if (f.vbr > 0) attrs[n_attrs++] = {2u, f.vbr};
+    if (f.sample_rate > 0) attrs[n_attrs++] = {4u, f.sample_rate};
+    if (f.bit_depth > 0) attrs[n_attrs++] = {5u, f.bit_depth};
+    w.u32(static_cast<uint32_t>(n_attrs));
+    for (size_t i = 0; i < n_attrs; ++i) {
+        w.u32(attrs[i].first);
+        w.u32(attrs[i].second);
     }
 }
+
+struct FastByteBuf {
+    uint8_t stack[4096];
+    std::vector<uint8_t> spill;
+    uint8_t* base = stack;
+    uint8_t* cur = stack;
+    uint8_t* end = stack + sizeof(stack);
+
+    __attribute__((noinline)) void grow(size_t need) {
+        size_t used = static_cast<size_t>(cur - base);
+        size_t new_cap = std::max(static_cast<size_t>(end - base) * 2, used + need + 256);
+        if (base == stack) {
+            spill.resize(new_cap);
+            if (used > 0) std::memcpy(spill.data(), stack, used);
+        } else {
+            spill.resize(new_cap);
+        }
+        base = spill.data();
+        cur = base + used;
+        end = base + new_cap;
+    }
+
+    void ensure(size_t need) {
+        if (__builtin_expect(static_cast<size_t>(end - cur) < need, 0)) grow(need);
+    }
+    void u8(uint8_t v) {
+        ensure(1);
+        *cur++ = v;
+    }
+    void u32(uint32_t v) {
+        ensure(4);
+        if constexpr (std::endian::native == std::endian::little) {
+            std::memcpy(cur, &v, 4);
+        } else {
+            cur[0] = static_cast<uint8_t>(v & 0xFF);
+            cur[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+            cur[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+            cur[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+        }
+        cur += 4;
+    }
+    void u64(uint64_t v) {
+        ensure(8);
+        if constexpr (std::endian::native == std::endian::little) {
+            std::memcpy(cur, &v, 8);
+        } else {
+            u32(static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+            u32(static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFULL));
+            return;
+        }
+        cur += 8;
+    }
+    void boolean(bool v) { u8(v ? 1 : 0); }
+    void str(std::string_view s) {
+        u32(static_cast<uint32_t>(s.size()));
+        if (!s.empty()) {
+            ensure(s.size());
+            std::memcpy(cur, s.data(), s.size());
+            cur += s.size();
+        }
+    }
+    const uint8_t* data() const { return base; }
+    size_t size() const { return static_cast<size_t>(cur - base); }
+};
 
 bool read_file_entry(SlskReader& r, SlskFileEntry& f) {
     uint8_t code = 0;
@@ -371,13 +443,16 @@ bool SlskReader::str(std::string& out, size_t max_len) {
 bool SlskReader::ipv4(std::string& out) {
     if (remaining() < 4) return false;
     // Wire bytes are reversed octet order: b0=d, b1=c, b2=b, b3=a -> a.b.c.d
-    std::ostringstream oss;
-    oss << static_cast<int>(data_[pos_ + 3]) << '.'
-        << static_cast<int>(data_[pos_ + 2]) << '.'
-        << static_cast<int>(data_[pos_ + 1]) << '.'
-        << static_cast<int>(data_[pos_ + 0]);
+    char buf[16];
+    char* p = buf;
+    for (int i = 3; i >= 0; --i) {
+        if (i != 3) *p++ = '.';
+        auto [np, ec] = std::to_chars(p, buf + sizeof(buf), static_cast<unsigned>(data_[pos_ + i]));
+        if (ec != std::errc{}) return false;
+        p = np;
+    }
     pos_ += 4;
-    out = oss.str();
+    out.assign(buf, static_cast<size_t>(p - buf));
     return true;
 }
 
@@ -407,48 +482,159 @@ std::vector<uint8_t> slsk_pack_peer_msg(uint32_t code, const std::vector<uint8_t
     return slsk_pack_server_msg(code, payload);
 }
 
-bool slsk_zlib_compress(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
-    uLongf dest_len = ::compressBound(static_cast<uLong>(in.size()));
-    out.resize(dest_len);
-    int rc = ::compress2(out.data(), &dest_len, in.data(), static_cast<uLong>(in.size()), Z_BEST_SPEED);
-    if (rc != Z_OK) {
+namespace {
+struct ZDeflateGuard {
+    z_stream zs {};
+    bool ok = false;
+    ZDeflateGuard() {
+        ok = (::deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15, 4, Z_DEFAULT_STRATEGY) == Z_OK);
+    }
+    ~ZDeflateGuard() {
+        if (ok) ::deflateEnd(&zs);
+    }
+};
+
+struct ZInflateGuard {
+    z_stream zs {};
+    bool ok = false;
+    ZInflateGuard() {
+        ok = (::inflateInit(&zs) == Z_OK);
+    }
+    ~ZInflateGuard() {
+        if (ok) ::inflateEnd(&zs);
+    }
+};
+
+bool slsk_zlib_decompress_view(const uint8_t* in, size_t in_len,
+                               uint8_t* stack_buf, size_t stack_cap,
+                               std::vector<uint8_t>& spill,
+                               const uint8_t*& out_ptr, size_t& out_len,
+                               size_t max_out = 64ULL * 1024 * 1024) {
+    out_ptr = nullptr;
+    out_len = 0;
+    if (!in || in_len == 0) return false;
+    thread_local ZInflateGuard guard;
+    if (!guard.ok) return false;
+    z_stream& zs = guard.zs;
+    if (::inflateReset(&zs) != Z_OK) return false;
+
+    zs.next_in = const_cast<Bytef*>(in);
+    zs.avail_in = static_cast<uInt>(in_len);
+    zs.next_out = stack_buf;
+    zs.avail_out = static_cast<uInt>(stack_cap);
+
+    int rc = ::inflate(&zs, Z_NO_FLUSH);
+    if (rc == Z_STREAM_END) {
+        out_ptr = stack_buf;
+        out_len = zs.total_out;
+        return true;
+    }
+    if (rc != Z_OK && !(rc == Z_BUF_ERROR && zs.avail_out == 0)) return false;
+
+    // Spill into dynamic buffer preserving already-inflated prefix
+    size_t produced = zs.total_out;
+    size_t cap = std::min<size_t>(std::max<size_t>(stack_cap * 2, in_len * 3), max_out);
+    if (cap <= produced) return false;
+    spill.resize(cap);
+    std::memcpy(spill.data(), stack_buf, produced);
+
+    rc = Z_OK;
+    while (rc == Z_OK) {
+        if (zs.total_out >= spill.size()) {
+            if (spill.size() >= max_out) {
+                spill.clear();
+                return false;
+            }
+            size_t new_cap = std::min<size_t>(spill.size() * 2, max_out);
+            spill.resize(new_cap);
+        }
+        zs.next_out = spill.data() + zs.total_out;
+        zs.avail_out = static_cast<uInt>(spill.size() - zs.total_out);
+        rc = ::inflate(&zs, Z_NO_FLUSH);
+        if (rc == Z_BUF_ERROR && zs.avail_out == 0) {
+            rc = Z_OK;
+        }
+    }
+    if (rc != Z_STREAM_END) {
+        spill.clear();
+        return false;
+    }
+    out_ptr = spill.data();
+    out_len = zs.total_out;
+    return true;
+}
+bool slsk_zlib_compress_raw(const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    thread_local ZDeflateGuard guard;
+    if (!guard.ok) return false;
+    z_stream& zs = guard.zs;
+    if (::deflateReset(&zs) != Z_OK) return false;
+    uLong bound = ::deflateBound(&zs, static_cast<uLong>(in_len));
+    zs.next_in = const_cast<Bytef*>(in);
+    zs.avail_in = static_cast<uInt>(in_len);
+    if (bound <= 16384) {
+        uint8_t stack_buf[16384];
+        zs.next_out = stack_buf;
+        zs.avail_out = static_cast<uInt>(sizeof(stack_buf));
+        int rc = ::deflate(&zs, Z_FINISH);
+        if (rc != Z_STREAM_END) {
+            out.clear();
+            return false;
+        }
+        out.assign(stack_buf, stack_buf + zs.total_out);
+        return true;
+    }
+    out.resize(bound);
+    zs.next_out = out.data();
+    zs.avail_out = static_cast<uInt>(out.size());
+    int rc = ::deflate(&zs, Z_FINISH);
+    if (rc != Z_STREAM_END) {
         out.clear();
         return false;
     }
-    out.resize(dest_len);
+    out.resize(zs.total_out);
     return true;
+}
+}  // namespace
+
+bool slsk_zlib_compress(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
+    return slsk_zlib_compress_raw(in.data(), in.size(), out);
 }
 
 bool slsk_zlib_decompress(const uint8_t* in, size_t in_len, std::vector<uint8_t>& out, size_t max_out) {
     out.clear();
     if (!in || in_len == 0) return false;
-    z_stream zs {};
+    thread_local ZInflateGuard guard;
+    if (!guard.ok) return false;
+    z_stream& zs = guard.zs;
+    if (::inflateReset(&zs) != Z_OK) return false;
+
+    size_t cap = std::min<size_t>(std::max<size_t>(in_len * 3, 4096), max_out);
+    out.resize(cap);
     zs.next_in = const_cast<Bytef*>(in);
     zs.avail_in = static_cast<uInt>(in_len);
-    if (::inflateInit(&zs) != Z_OK) return false;
 
-    out.reserve(std::min<size_t>(std::max<size_t>(in_len * 3, 4096), max_out));
-    uint8_t chunk[32768];
     int rc = Z_OK;
     while (rc == Z_OK) {
-        zs.next_out = chunk;
-        zs.avail_out = sizeof(chunk);
-        rc = ::inflate(&zs, Z_NO_FLUSH);
-        size_t produced = sizeof(chunk) - zs.avail_out;
-        if (produced > 0) {
-            if (out.size() + produced > max_out) {
-                ::inflateEnd(&zs);
+        if (zs.total_out >= out.size()) {
+            if (out.size() >= max_out) {
                 out.clear();
                 return false;
             }
-            out.insert(out.end(), chunk, chunk + produced);
+            size_t new_cap = std::min<size_t>(out.size() * 2, max_out);
+            out.resize(new_cap);
+        }
+        zs.next_out = out.data() + zs.total_out;
+        zs.avail_out = static_cast<uInt>(out.size() - zs.total_out);
+        rc = ::inflate(&zs, Z_NO_FLUSH);
+        if (rc == Z_BUF_ERROR && zs.avail_out == 0) {
+            rc = Z_OK;
         }
     }
-    ::inflateEnd(&zs);
     if (rc != Z_STREAM_END) {
         out.clear();
         return false;
     }
+    out.resize(zs.total_out);
     return true;
 }
 
@@ -458,9 +644,14 @@ bool slsk_zlib_decompress(const uint8_t* in, size_t in_len, std::vector<uint8_t>
 
 bool slsk_parse_search_response(const uint8_t* payload, size_t len, SlskSearchResponse& out) {
     out = SlskSearchResponse{};
-    std::vector<uint8_t> raw;
-    if (!slsk_zlib_decompress(payload, len, raw)) return false;
-    SlskReader r(raw);
+    uint8_t stack_raw[16384];
+    thread_local std::vector<uint8_t> tls_spill;
+    const uint8_t* raw_ptr = nullptr;
+    size_t raw_len = 0;
+    if (!slsk_zlib_decompress_view(payload, len, stack_raw, sizeof(stack_raw), tls_spill, raw_ptr, raw_len)) {
+        return false;
+    }
+    SlskReader r(raw_ptr, raw_len);
     if (!r.str(out.username, 128)) return false;
     if (!r.u32(out.token)) return false;
     uint32_t n_results = 0;
@@ -474,31 +665,39 @@ bool slsk_parse_search_response(const uint8_t* payload, size_t len, SlskSearchRe
     if (!r.boolean(out.slots_free)) return false;
     if (!r.u32(out.upload_speed)) return false;
     if (!r.u32(out.queue_len)) return false;
+    if (tls_spill.capacity() > 1024 * 1024) {
+        std::vector<uint8_t>().swap(tls_spill);
+    }
     // Optional trailing fields: unknown uint32 + locked results (we skip safely)
     return true;
 }
 
 std::vector<uint8_t> slsk_pack_search_response(const SlskSearchResponse& resp) {
-    SlskWriter w;
+    FastByteBuf w;
     w.str(resp.username);
     w.u32(resp.token);
     w.u32(static_cast<uint32_t>(resp.results.size()));
-    for (const auto& f : resp.results) write_file_entry(w, f);
+    for (const auto& f : resp.results) write_file_entry_to(w, f);
     w.boolean(resp.slots_free);
     w.u32(resp.upload_speed);
     w.u32(resp.queue_len);
     w.u32(0);  // unknown
     w.u32(0);  // locked results count
     std::vector<uint8_t> z;
-    slsk_zlib_compress(w.bytes(), z);
+    slsk_zlib_compress_raw(w.data(), w.size(), z);
     return z;
 }
 
 bool slsk_parse_shared_file_list(const uint8_t* payload, size_t len, std::vector<SlskSharedFolder>& out) {
     out.clear();
-    std::vector<uint8_t> raw;
-    if (!slsk_zlib_decompress(payload, len, raw)) return false;
-    SlskReader r(raw);
+    uint8_t stack_raw[16384];
+    thread_local std::vector<uint8_t> tls_spill;
+    const uint8_t* raw_ptr = nullptr;
+    size_t raw_len = 0;
+    if (!slsk_zlib_decompress_view(payload, len, stack_raw, sizeof(stack_raw), tls_spill, raw_ptr, raw_len)) {
+        return false;
+    }
+    SlskReader r(raw_ptr, raw_len);
     uint32_t n_folders = 0;
     if (!r.u32(n_folders) || n_folders > 100000) return false;
     out.reserve(std::min<uint32_t>(n_folders, 256));
@@ -515,21 +714,24 @@ bool slsk_parse_shared_file_list(const uint8_t* payload, size_t len, std::vector
         }
         out.push_back(std::move(sf));
     }
+    if (tls_spill.capacity() > 1024 * 1024) {
+        std::vector<uint8_t>().swap(tls_spill);
+    }
     return true;
 }
 
 std::vector<uint8_t> slsk_pack_shared_file_list(const std::vector<SlskSharedFolder>& folders) {
-    SlskWriter w;
+    FastByteBuf w;
     w.u32(static_cast<uint32_t>(folders.size()));
     for (const auto& sf : folders) {
         w.str(sf.folder);
         w.u32(static_cast<uint32_t>(sf.files.size()));
-        for (const auto& f : sf.files) write_file_entry(w, f);
+        for (const auto& f : sf.files) write_file_entry_to(w, f);
     }
     w.u32(0);  // unknown
     w.u32(0);  // private folders
     std::vector<uint8_t> z;
-    slsk_zlib_compress(w.bytes(), z);
+    slsk_zlib_compress_raw(w.data(), w.size(), z);
     return z;
 }
 
@@ -913,6 +1115,7 @@ struct TransferSlot {
     std::string part_path;
     std::atomic<uint64_t> bytes_received{0};
     std::atomic<int64_t> last_rx_ms{0};
+    std::atomic<bool> cancelled{false};
     int64_t created_ms = 0;
     int queue_place = -1;
     bool truncate_part = false;
@@ -922,7 +1125,7 @@ struct TransferSlot {
 };
 
 struct ConnBuf {
-    static constexpr size_t kWriteBufFlush = 256 * 1024;
+    static constexpr size_t kWriteBufFlush = 512 * 1024;
     static constexpr size_t kInBufCompactAt = 65536;
 
     int fd = -1;
@@ -937,15 +1140,20 @@ struct ConnBuf {
     size_t out_off = 0;
     int64_t created_ms = 0;
     int64_t last_active_ms = 0;
+#if defined(__linux__)
+    uint32_t ep_mask = 0;
+#endif
 
     // For PeerF
     bool f_got_token = false;
     bool f_sent_offset = false;
     uint64_t f_slot_id = 0;
+    std::shared_ptr<TransferSlot> f_slot;
     int file_fd = -1;
     uint64_t f_bytes_written = 0;
     uint64_t f_target_size = 0;
-    std::string f_write_buf;
+    std::unique_ptr<char[]> f_write_buf;
+    size_t f_write_len = 0;
 
     size_t in_avail() const { return in_buf.size() - in_off; }
     const char* in_data() const { return in_buf.data() + in_off; }
@@ -1236,9 +1444,14 @@ private:
     std::map<uint32_t, uint64_t> pending_f_transfers_;  // transfer_token -> slot_id
 
     // IO-thread-only state (avoids mutex contention and per-tick allocations)
-    std::map<int, ConnBuf> conns_;
+    std::unordered_map<int, ConnBuf> conns_;
     std::unordered_map<std::string, int> peer_p_by_user_;
+#if defined(__linux__)
+    int epfd_ = -1;
+    std::vector<epoll_event> ep_events_;
+#else
     std::vector<pollfd> pfds_;
+#endif
     std::vector<SlskPeerRecord> pending_peer_db_;
     int64_t last_db_flush_ms_ = 0;
     bool sent_login_ = false;
@@ -1254,9 +1467,9 @@ private:
     }
 
     static bool flush_peer_f_buf(ConnBuf& c) {
-        if (c.file_fd < 0 || c.f_write_buf.empty()) return true;
-        const char* p = c.f_write_buf.data();
-        size_t rem = c.f_write_buf.size();
+        if (c.file_fd < 0 || c.f_write_len == 0 || !c.f_write_buf) return true;
+        const char* p = c.f_write_buf.get();
+        size_t rem = c.f_write_len;
         while (rem > 0) {
             ssize_t nw = ::write(c.file_fd, p, rem);
             if (nw <= 0) {
@@ -1266,8 +1479,8 @@ private:
             p += nw;
             rem -= static_cast<size_t>(nw);
         }
-        c.f_bytes_written += c.f_write_buf.size();
-        c.f_write_buf.clear();
+        c.f_bytes_written += c.f_write_len;
+        c.f_write_len = 0;
         return true;
     }
 
@@ -1355,6 +1568,9 @@ private:
                 }
             }
         }
+#if defined(__linux__)
+        if (epfd_ >= 0) ::epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
+#endif
         ::close(fd);
         conns_.erase(it);
     }
@@ -1503,7 +1719,7 @@ private:
             c.out_buf.append(reinterpret_cast<const char*>(frame.data()), frame.size());
             if (ctype == "F") {
                 c.role = ConnBuf::Role::PeerF;
-                tune_tcp_socket(cfd, 2 * 1024 * 1024, 0);
+                tune_tcp_socket(cfd, 4 * 1024 * 1024, 0);
             } else if (ctype == "P") {
                 c.role = ConnBuf::Role::PeerP;
             }
@@ -1649,31 +1865,48 @@ private:
         }
     }
 
-    bool handle_peer_f_data(ConnBuf& c, const char* data, size_t len) {
-        if (len == 0 || c.file_fd < 0) return true;
-        uint64_t buffered_total = c.f_bytes_written + c.f_write_buf.size();
-        size_t to_copy = len;
-        if (c.f_target_size > 0) {
-            if (buffered_total >= c.f_target_size) to_copy = 0;
-            else to_copy = static_cast<size_t>(std::min<uint64_t>(len, c.f_target_size - buffered_total));
+    bool handle_peer_f_data(ConnBuf& c, const char* data, size_t len, int64_t tick_ms) {
+        if (c.file_fd < 0 || !c.f_slot || c.f_slot->cancelled.load(std::memory_order_relaxed)) return false;
+        if (len == 0) return true;
+
+        if (data == nullptr) {
+            // Bytes were recv()'d directly into c.f_write_buf[c.f_write_len..c.f_write_len+len)
+            c.f_write_len += len;
+        } else {
+            uint64_t buffered_total = c.f_bytes_written + c.f_write_len;
+            size_t to_copy = len;
+            if (c.f_target_size > 0) {
+                if (buffered_total >= c.f_target_size) to_copy = 0;
+                else to_copy = static_cast<size_t>(std::min<uint64_t>(len, c.f_target_size - buffered_total));
+            }
+            size_t off = 0;
+            while (off < to_copy) {
+                size_t room = ConnBuf::kWriteBufFlush - c.f_write_len;
+                size_t take = std::min(room, to_copy - off);
+                std::memcpy(c.f_write_buf.get() + c.f_write_len, data + off, take);
+                c.f_write_len += take;
+                off += take;
+                if (c.f_write_len >= ConnBuf::kWriteBufFlush) {
+                    if (!flush_peer_f_buf(c)) return false;
+                }
+            }
         }
-        if (to_copy > 0) {
-            c.f_write_buf.append(data, to_copy);
-            buffered_total += to_copy;
-        }
+
+        uint64_t buffered_total = c.f_bytes_written + c.f_write_len;
         bool reached_end = (c.f_target_size > 0 && buffered_total >= c.f_target_size);
-        if (c.f_write_buf.size() >= ConnBuf::kWriteBufFlush || reached_end) {
+        if (c.f_write_len >= ConnBuf::kWriteBufFlush || reached_end) {
             if (!flush_peer_f_buf(c)) return false;
         }
-        std::lock_guard<std::mutex> lk(mu_);
-        auto sit = slots_.find(c.f_slot_id);
-        if (sit == slots_.end() || sit->second->state == TransferState::Cancelled) return false;
-        sit->second->bytes_received.store(buffered_total);
-        sit->second->last_rx_ms.store(now_ms());
+        // Steady-state update is 100% lock-free
+        c.f_slot->bytes_received.store(buffered_total, std::memory_order_release);
+        c.f_slot->last_rx_ms.store(tick_ms, std::memory_order_relaxed);
         if (reached_end) {
             ::close(c.file_fd);
             c.file_fd = -1;
-            sit->second->state = TransferState::Completed;
+            std::lock_guard<std::mutex> lk(mu_);
+            if (c.f_slot->state != TransferState::Cancelled) {
+                c.f_slot->state = TransferState::Completed;
+            }
             cv_.notify_all();
             return false;  // downloader closes F connection first per SLSKPROTOCOL.md
         }
@@ -1706,13 +1939,15 @@ private:
         uint64_t start_off = (off > 0 && !slot->truncate_part) ? static_cast<uint64_t>(off) : 0;
         c.file_fd = ffd;
         c.f_slot_id = slot->id;
+        c.f_slot = slot;
         c.f_bytes_written = start_off;
         c.f_target_size = (slot->negotiated_size > 0) ? slot->negotiated_size : slot->expected_size;
-        c.f_write_buf.reserve(ConnBuf::kWriteBufFlush);
+        if (!c.f_write_buf) c.f_write_buf = std::make_unique<char[]>(ConnBuf::kWriteBufFlush);
+        c.f_write_len = 0;
         if (c.f_target_size > 0 && start_off == 0) {
             preallocate_file(ffd, c.f_target_size, true);
         }
-        tune_tcp_socket(c.fd, 2 * 1024 * 1024, 0);
+        tune_tcp_socket(c.fd, 4 * 1024 * 1024, 0);
 
         uint8_t obuf[8];
         write_u64_le(obuf, start_off);
@@ -1728,7 +1963,7 @@ private:
         return true;
     }
 
-    bool process_conn_input(ConnBuf& c) {
+    bool process_conn_input(ConnBuf& c, int64_t tick_ms) {
         if (c.role == ConnBuf::Role::PeerF) {
             if (!c.f_got_token) {
                 if (c.in_avail() < 4) return true;
@@ -1739,7 +1974,7 @@ private:
             }
             if (c.in_avail() > 0) {
                 size_t avail = c.in_avail();
-                if (!handle_peer_f_data(c, c.in_data(), avail)) return false;
+                if (!handle_peer_f_data(c, c.in_data(), avail, tick_ms)) return false;
                 c.consume_in(avail);
             }
             return true;
@@ -1784,7 +2019,7 @@ private:
                     c.peer_user_lower = to_lower(uname);
                     if (ctype == "F") {
                         c.role = ConnBuf::Role::PeerF;
-                        tune_tcp_socket(c.fd, 2 * 1024 * 1024, 0);
+                        tune_tcp_socket(c.fd, 4 * 1024 * 1024, 0);
                     } else if (ctype == "P") {
                         c.role = ConnBuf::Role::PeerP;
                         register_peer_p(c.peer_user_lower, c.fd);
@@ -1795,7 +2030,7 @@ private:
                     return false;
                 }
                 c.consume_in(4 + mlen);
-                if (c.role == ConnBuf::Role::PeerF) return process_conn_input(c);
+                if (c.role == ConnBuf::Role::PeerF) return process_conn_input(c, tick_ms);
             } else if (c.role == ConnBuf::Role::PeerP) {
                 if (mlen < 4) return false;
                 handle_peer_p_msg(c, read_u32_le(body), body + 4, mlen - 4);
@@ -1830,6 +2065,7 @@ private:
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (auto it = slots_.find(slot_id); it != slots_.end()) {
+                it->second->cancelled.store(true, std::memory_order_release);
                 it->second->state = TransferState::Cancelled;
             }
             for (auto it = pending_f_transfers_.begin(); it != pending_f_transfers_.end();) {
@@ -1905,6 +2141,138 @@ private:
         std::vector<int> to_close;
         char recv_buf[65536];
 
+#if defined(__linux__)
+        epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
+        ep_events_.resize(64);
+        if (epfd_ >= 0) {
+            epoll_event ee {};
+            ee.events = EPOLLIN;
+            ee.data.fd = wake_pipe_[0];
+            ::epoll_ctl(epfd_, EPOLL_CTL_ADD, wake_pipe_[0], &ee);
+            if (listen_fd_ >= 0) {
+                ee.events = EPOLLIN;
+                ee.data.fd = listen_fd_;
+                ::epoll_ctl(epfd_, EPOLL_CTL_ADD, listen_fd_, &ee);
+            }
+        }
+        auto sync_epoll_conn = [&](int fd, ConnBuf& c) {
+            if (epfd_ < 0) return;
+            uint32_t want = c.connecting
+                                ? static_cast<uint32_t>(EPOLLOUT | EPOLLERR | EPOLLHUP)
+                                : (static_cast<uint32_t>(EPOLLIN | EPOLLERR | EPOLLHUP) |
+                                   (c.out_off < c.out_buf.size() ? static_cast<uint32_t>(EPOLLOUT) : 0u));
+            if (want == c.ep_mask) return;
+            epoll_event ee {};
+            ee.events = want;
+            ee.data.fd = fd;
+            if (c.ep_mask == 0) ::epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ee);
+            else ::epoll_ctl(epfd_, EPOLL_CTL_MOD, fd, &ee);
+            c.ep_mask = want;
+        };
+#endif
+
+        auto service_conn_event = [&](int fd, bool ev_in, bool ev_out, bool ev_err, bool ev_hup, int64_t tick_ms) {
+            auto it = conns_.find(fd);
+            if (it == conns_.end()) return;
+            ConnBuf& c = it->second;
+
+            if (ev_err) {
+                to_close.push_back(fd);
+                return;
+            }
+            if (c.connecting && ev_out) {
+                int so_err = 0;
+                socklen_t sl = sizeof(so_err);
+                if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) != 0 || so_err != 0) {
+                    to_close.push_back(fd);
+                    return;
+                }
+                c.connecting = false;
+                c.last_active_ms = tick_ms;
+                if (c.role == ConnBuf::Role::Server && !sent_login_) {
+                    sent_login_ = true;
+                    SlskWriter lw;
+                    lw.str(creds_.username);
+                    lw.str(creds_.password);
+                    lw.u32(kSlskMajorVersion);
+                    lw.str(md5_hex(creds_.username + creds_.password));
+                    lw.u32(kSlskMinorVersion);
+                    auto frame = slsk_pack_server_msg(kSrvLogin, lw.bytes());
+                    c.out_buf.append(reinterpret_cast<const char*>(frame.data()), frame.size());
+                } else if (c.role == ConnBuf::Role::OutboundDirectP) {
+                    c.role = ConnBuf::Role::PeerP;
+                    register_peer_p(c.peer_user_lower, fd);
+                } else if (c.role == ConnBuf::Role::PeerP) {
+                    register_peer_p(c.peer_user_lower, fd);
+                }
+            }
+            if (!c.connecting && ev_out && c.out_off < c.out_buf.size()) {
+                while (c.out_off < c.out_buf.size()) {
+                    ssize_t nw = safe_send(fd, c.out_buf.data() + c.out_off, c.out_buf.size() - c.out_off);
+                    if (nw > 0) {
+                        c.out_off += static_cast<size_t>(nw);
+                        c.last_active_ms = tick_ms;
+                    } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                        break;
+                    } else {
+                        to_close.push_back(fd);
+                        return;
+                    }
+                }
+                if (c.out_off >= c.out_buf.size()) {
+                    c.out_buf.clear();
+                    c.out_off = 0;
+                }
+            }
+            if (!c.connecting && (ev_in || ev_hup)) {
+                bool closed = false;
+                while (true) {
+                    if (c.role == ConnBuf::Role::PeerF && c.f_got_token && c.in_avail() == 0 && c.f_write_buf) {
+                        size_t space = ConnBuf::kWriteBufFlush - c.f_write_len;
+                        if (c.f_target_size > 0) {
+                            uint64_t cur = c.f_bytes_written + c.f_write_len;
+                            if (cur >= c.f_target_size) {
+                                closed = true;
+                                break;
+                            }
+                            space = std::min<size_t>(space, static_cast<size_t>(c.f_target_size - cur));
+                        }
+                        ssize_t nr = ::recv(fd, c.f_write_buf.get() + c.f_write_len, space, 0);
+                        if (nr > 0) {
+                            c.last_active_ms = tick_ms;
+                            if (!handle_peer_f_data(c, nullptr, static_cast<size_t>(nr), tick_ms)) {
+                                closed = true;
+                                break;
+                            }
+                        } else if (nr == 0) {
+                            closed = true;
+                            break;
+                        } else {
+                            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) closed = true;
+                            break;
+                        }
+                    } else {
+                        ssize_t nr = ::recv(fd, recv_buf, sizeof(recv_buf), 0);
+                        if (nr > 0) {
+                            c.last_active_ms = tick_ms;
+                            c.in_buf.append(recv_buf, static_cast<size_t>(nr));
+                            if (!process_conn_input(c, tick_ms)) {
+                                closed = true;
+                                break;
+                            }
+                        } else if (nr == 0) {
+                            closed = true;
+                            break;
+                        } else {
+                            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) closed = true;
+                            break;
+                        }
+                    }
+                }
+                if (closed) to_close.push_back(fd);
+            }
+        };
+
         while (running_.load()) {
             flush_peer_queues();
 
@@ -1930,138 +2298,94 @@ private:
                 flush_pending_peer_db();
             }
 
-            pfds_.clear();
-            pfds_.reserve(2 + conns_.size());
-            pfds_.push_back({wake_pipe_[0], POLLIN, 0});
-            if (listen_fd_ >= 0) pfds_.push_back({listen_fd_, POLLIN, 0});
-            for (const auto& [fd, c] : conns_) {
-                short ev = c.connecting ? POLLOUT : static_cast<short>(POLLIN | (c.out_off < c.out_buf.size() ? POLLOUT : 0));
-                pfds_.push_back({fd, ev, 0});
-            }
-
-            int rc = ::poll(pfds_.data(), static_cast<nfds_t>(pfds_.size()), 100);
-            if (rc < 0 && errno != EINTR) break;
-
-            if (pfds_[0].revents & POLLIN) {
-                char drain[128];
-                while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
-            }
-
-            size_t conn_start = 1;
-            if (listen_fd_ >= 0) {
-                conn_start = 2;
-                if (pfds_[1].revents & POLLIN) {
-                    while (true) {
-                        int cfd = ::accept(listen_fd_, nullptr, nullptr);
-                        if (cfd < 0) break;
-                        set_nonblock_cloexec(cfd);
-                        tune_tcp_socket(cfd);
-                        ConnBuf cb;
-                        cb.fd = cfd;
-                        cb.role = ConnBuf::Role::InboundUnknown;
-                        cb.created_ms = now_ms();
-                        cb.last_active_ms = cb.created_ms;
-                        conns_[cfd] = std::move(cb);
-                    }
-                }
-            }
-
             to_close.clear();
-            for (size_t i = conn_start; i < pfds_.size(); ++i) {
-                int fd = pfds_[i].fd;
-                short rev = pfds_[i].revents;
-                auto it = conns_.find(fd);
-                if (it == conns_.end()) continue;
-                ConnBuf& c = it->second;
+#if defined(__linux__)
+            if (epfd_ >= 0) {
+                for (auto& [fd, c] : conns_) sync_epoll_conn(fd, c);
+                int rc = ::epoll_wait(epfd_, ep_events_.data(), static_cast<int>(ep_events_.size()), 100);
+                if (rc < 0 && errno != EINTR) break;
+                int64_t ev_ms = now_ms();
+                for (int i = 0; i < rc; ++i) {
+                    int fd = ep_events_[i].data.fd;
+                    uint32_t ev = ep_events_[i].events;
+                    if (fd == wake_pipe_[0]) {
+                        char drain[128];
+                        while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
+                    } else if (fd == listen_fd_) {
+                        while (true) {
+                            int cfd = ::accept(listen_fd_, nullptr, nullptr);
+                            if (cfd < 0) break;
+                            set_nonblock_cloexec(cfd);
+                            tune_tcp_socket(cfd);
+                            ConnBuf cb;
+                            cb.fd = cfd;
+                            cb.role = ConnBuf::Role::InboundUnknown;
+                            cb.created_ms = ev_ms;
+                            cb.last_active_ms = ev_ms;
+                            conns_.emplace(cfd, std::move(cb));
+                        }
+                    } else {
+                        service_conn_event(fd, (ev & EPOLLIN) != 0, (ev & EPOLLOUT) != 0,
+                                           (ev & EPOLLERR) != 0, (ev & EPOLLHUP) != 0, ev_ms);
+                    }
+                }
+            } else
+#endif
+            {
+#if !defined(__linux__)
+                pfds_.clear();
+                pfds_.reserve(2 + conns_.size());
+                pfds_.push_back({wake_pipe_[0], POLLIN, 0});
+                if (listen_fd_ >= 0) pfds_.push_back({listen_fd_, POLLIN, 0});
+                for (const auto& [fd, c] : conns_) {
+                    short ev = c.connecting ? POLLOUT : static_cast<short>(POLLIN | (c.out_off < c.out_buf.size() ? POLLOUT : 0));
+                    pfds_.push_back({fd, ev, 0});
+                }
 
-                if (rev & (POLLERR | POLLNVAL)) {
-                    to_close.push_back(fd);
-                    continue;
+                int rc = ::poll(pfds_.data(), static_cast<nfds_t>(pfds_.size()), 100);
+                if (rc < 0 && errno != EINTR) break;
+                int64_t ev_ms = now_ms();
+
+                if (pfds_[0].revents & POLLIN) {
+                    char drain[128];
+                    while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
                 }
-                if (c.connecting && (rev & POLLOUT)) {
-                    int so_err = 0;
-                    socklen_t sl = sizeof(so_err);
-                    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) != 0 || so_err != 0) {
-                        to_close.push_back(fd);
-                        continue;
-                    }
-                    c.connecting = false;
-                    c.last_active_ms = now_ms();
-                    if (c.role == ConnBuf::Role::Server && !sent_login_) {
-                        sent_login_ = true;
-                        SlskWriter lw;
-                        lw.str(creds_.username);
-                        lw.str(creds_.password);
-                        lw.u32(kSlskMajorVersion);
-                        lw.str(md5_hex(creds_.username + creds_.password));
-                        lw.u32(kSlskMinorVersion);
-                        auto frame = slsk_pack_server_msg(kSrvLogin, lw.bytes());
-                        c.out_buf.append(reinterpret_cast<const char*>(frame.data()), frame.size());
-                    } else if (c.role == ConnBuf::Role::OutboundDirectP) {
-                        c.role = ConnBuf::Role::PeerP;
-                        register_peer_p(c.peer_user_lower, fd);
-                    } else if (c.role == ConnBuf::Role::PeerP) {
-                        register_peer_p(c.peer_user_lower, fd);
-                    }
-                }
-                if (!c.connecting && (rev & POLLOUT) && c.out_off < c.out_buf.size()) {
-                    while (c.out_off < c.out_buf.size()) {
-                        ssize_t nw = safe_send(fd, c.out_buf.data() + c.out_off, c.out_buf.size() - c.out_off);
-                        if (nw > 0) {
-                            c.out_off += static_cast<size_t>(nw);
-                            c.last_active_ms = now_ms();
-                        } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-                            break;
-                        } else {
-                            to_close.push_back(fd);
-                            break;
+
+                size_t conn_start = 1;
+                if (listen_fd_ >= 0) {
+                    conn_start = 2;
+                    if (pfds_[1].revents & POLLIN) {
+                        while (true) {
+                            int cfd = ::accept(listen_fd_, nullptr, nullptr);
+                            if (cfd < 0) break;
+                            set_nonblock_cloexec(cfd);
+                            tune_tcp_socket(cfd);
+                            ConnBuf cb;
+                            cb.fd = cfd;
+                            cb.role = ConnBuf::Role::InboundUnknown;
+                            cb.created_ms = ev_ms;
+                            cb.last_active_ms = ev_ms;
+                            conns_.emplace(cfd, std::move(cb));
                         }
                     }
-                    if (c.out_off >= c.out_buf.size()) {
-                        c.out_buf.clear();
-                        c.out_off = 0;
-                    }
                 }
-                if (!c.connecting && (rev & (POLLIN | POLLHUP))) {
-                    bool closed = false;
-                    while (true) {
-                        ssize_t nr = ::recv(fd, recv_buf, sizeof(recv_buf), 0);
-                        if (nr > 0) {
-                            c.last_active_ms = now_ms();
-                            if (c.role == ConnBuf::Role::PeerF && c.f_got_token && c.in_avail() == 0) {
-                                if (!handle_peer_f_data(c, recv_buf, static_cast<size_t>(nr))) {
-                                    closed = true;
-                                    break;
-                                }
-                            } else {
-                                c.in_buf.append(recv_buf, static_cast<size_t>(nr));
-                                if (!process_conn_input(c)) {
-                                    closed = true;
-                                    break;
-                                }
-                            }
-                        } else if (nr == 0) {
-                            closed = true;
-                            break;
-                        } else {
-                            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) closed = true;
-                            break;
-                        }
-                    }
-                    if (closed) to_close.push_back(fd);
+
+                for (size_t i = conn_start; i < pfds_.size(); ++i) {
+                    short rev = pfds_[i].revents;
+                    if (rev == 0) continue;
+                    service_conn_event(pfds_[i].fd, (rev & POLLIN) != 0, (rev & POLLOUT) != 0,
+                                       (rev & (POLLERR | POLLNVAL)) != 0, (rev & POLLHUP) != 0, ev_ms);
                 }
+#endif
             }
 
             int64_t now = now_ms();
             for (const auto& [fd, c] : conns_) {
                 if (c.connecting && (now - c.created_ms >= connect_timeout_ms_)) {
                     to_close.push_back(fd);
-                } else if (c.role == ConnBuf::Role::PeerF && c.f_slot_id != 0) {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    auto sit = slots_.find(c.f_slot_id);
-                    if (sit == slots_.end() || sit->second->state == TransferState::Cancelled) {
-                        to_close.push_back(fd);
-                    }
+                } else if (c.role == ConnBuf::Role::PeerF && c.f_slot &&
+                           c.f_slot->cancelled.load(std::memory_order_relaxed)) {
+                    to_close.push_back(fd);
                 }
             }
 
@@ -2075,6 +2399,9 @@ private:
         all_fds.reserve(conns_.size());
         for (const auto& [fd, _] : conns_) all_fds.push_back(fd);
         for (int fd : all_fds) close_conn(fd);
+#if defined(__linux__)
+        if (epfd_ >= 0) { ::close(epfd_); epfd_ = -1; }
+#endif
         if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
     }
 };
@@ -2463,7 +2790,8 @@ bool SoulseekEngine::download(const TaskRecord& task,
         if (on_progress) on_progress(dp);
     };
 
-    size_t n_workers = std::min(kMaxParallelFiles, jobs.size());
+    const size_t max_parallel = std::min<size_t>(16, std::max<size_t>(8, static_cast<size_t>(cpu_count()) * 2));
+    size_t n_workers = std::min(max_parallel, jobs.size());
     std::vector<std::thread> workers;
     workers.reserve(n_workers);
 

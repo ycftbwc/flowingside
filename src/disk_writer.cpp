@@ -6,9 +6,11 @@
 #include <liburing.h>
 #endif
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cstring>
 
@@ -27,22 +29,21 @@ DiskWriter::~DiskWriter() {
     close(ignored);
 }
 
-std::vector<uint8_t> DiskWriter::acquire_buf_locked(size_t reserve_hint) {
-    if (!free_bufs_.empty()) {
-        std::vector<uint8_t> b = std::move(free_bufs_.back());
-        free_bufs_.pop_back();
-        b.clear();
-        if (b.capacity() < reserve_hint) b.reserve(reserve_hint);
-        return b;
+DiskWriter::RawBuf DiskWriter::acquire_buf_locked(size_t min_size) {
+    for (size_t i = free_bufs_.size(); i > 0; --i) {
+        if (free_bufs_[i - 1].cap >= min_size) {
+            RawBuf b = std::move(free_bufs_[i - 1]);
+            if (i != free_bufs_.size()) free_bufs_[i - 1] = std::move(free_bufs_.back());
+            free_bufs_.pop_back();
+            return b;
+        }
     }
-    std::vector<uint8_t> b;
-    b.reserve(std::max(reserve_hint, kCoalesceLimit));
-    return b;
+    size_t cap = std::max(min_size, kCoalesceLimit);
+    return RawBuf{std::make_unique<uint8_t[]>(cap), cap};
 }
 
-void DiskWriter::release_buf_locked(std::vector<uint8_t>&& buf) {
-    if (free_bufs_.size() < 48 && buf.capacity() <= kCoalesceLimit * 2) {
-        buf.clear();
+void DiskWriter::release_buf_locked(RawBuf&& buf) {
+    if (buf.ptr && free_bufs_.size() < 48 && buf.cap <= kCoalesceLimit * 2) {
         free_bufs_.push_back(std::move(buf));
     }
 }
@@ -54,6 +55,39 @@ bool DiskWriter::pwrite_all_locked(uint64_t offset, const uint8_t* data, size_t 
         if (w < 0) {
             if (errno == EINTR) continue;
             err = std::string("pwrite failed: ") + std::strerror(errno);
+            return false;
+        }
+        done += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+bool DiskWriter::pwritev2_all_locked(uint64_t offset, const uint8_t* a, size_t alen,
+                                     const uint8_t* b, size_t blen, std::string& err) {
+    size_t total = alen + blen;
+    size_t done = 0;
+    while (done < total) {
+        struct iovec iov[2];
+        int iovcnt = 0;
+        if (done < alen) {
+            iov[iovcnt].iov_base = const_cast<uint8_t*>(a + done);
+            iov[iovcnt].iov_len = alen - done;
+            ++iovcnt;
+            if (blen > 0) {
+                iov[iovcnt].iov_base = const_cast<uint8_t*>(b);
+                iov[iovcnt].iov_len = blen;
+                ++iovcnt;
+            }
+        } else {
+            size_t bd = done - alen;
+            iov[iovcnt].iov_base = const_cast<uint8_t*>(b + bd);
+            iov[iovcnt].iov_len = blen - bd;
+            ++iovcnt;
+        }
+        ssize_t w = ::pwritev(fd_, iov, iovcnt, static_cast<off_t>(offset + done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            err = std::string("pwritev failed: ") + std::strerror(errno);
             return false;
         }
         done += static_cast<size_t>(w);
@@ -89,6 +123,25 @@ bool DiskWriter::open(const std::filesystem::path& path, uint64_t total_size, bo
     ring_.reset(new io_uring());
     if (::io_uring_queue_init(128, ring_.get(), 0) == 0) {
         uring_ok_ = true;
+        if (::io_uring_register_files(ring_.get(), &fd_, 1) == 0) {
+            uring_fixed_file_ = true;
+        }
+        if (total_size >= 2ULL * 1024 * 1024) {
+            fixed_slab_ = std::make_unique<uint8_t[]>(kFixedBufCount * kFixedBufSize);
+            std::array<struct iovec, kFixedBufCount> iovs{};
+            for (size_t i = 0; i < kFixedBufCount; ++i) {
+                iovs[i].iov_base = fixed_slab_.get() + i * kFixedBufSize;
+                iovs[i].iov_len = kFixedBufSize;
+            }
+            if (::io_uring_register_buffers(ring_.get(), iovs.data(), static_cast<unsigned>(kFixedBufCount)) == 0) {
+                uring_fixed_bufs_ = true;
+                fixed_buf_free_mask_ = 0xFFFFFFFFu;
+            } else {
+                fixed_slab_.reset();
+                uring_fixed_bufs_ = false;
+                fixed_buf_free_mask_ = 0;
+            }
+        }
     } else {
         ring_.reset();
         uring_ok_ = false;
@@ -153,22 +206,30 @@ bool DiskWriter::drain_cqes_locked(bool wait_all, std::string& err) {
         if (!slot.in_use) continue;
 
         uint64_t off = slot.offset;
-        std::vector<uint8_t> data = std::move(slot.buf);
+        size_t len = slot.len;
+        int fidx = slot.fixed_buf_idx;
+        RawBuf data = std::move(slot.buf);
+        const uint8_t* ptr = (fidx >= 0) ? (fixed_slab_.get() + static_cast<size_t>(fidx) * kFixedBufSize)
+                                         : data.ptr.get();
         slot.in_use = false;
+        slot.fixed_buf_idx = -1;
+        slot.len = 0;
 
+        bool ok = true;
         if (res < 0) {
-            release_buf_locked(std::move(data));
             err = std::string("io_uring write failed: ") + std::strerror(-res);
-            return false;
-        }
-        if (static_cast<size_t>(res) < data.size()) {
+            ok = false;
+        } else if (static_cast<size_t>(res) < len) {
             size_t done = static_cast<size_t>(res);
-            if (!pwrite_all_locked(off + done, data.data() + done, data.size() - done, err)) {
-                release_buf_locked(std::move(data));
-                return false;
-            }
+            ok = pwrite_all_locked(off + done, ptr + done, len - done, err);
         }
-        release_buf_locked(std::move(data));
+
+        if (fidx >= 0) {
+            fixed_buf_free_mask_ |= (1u << fidx);
+        } else {
+            release_buf_locked(std::move(data));
+        }
+        if (!ok) return false;
     }
 #else
     (void)wait_all;
@@ -184,7 +245,7 @@ bool DiskWriter::drain_overlapping_inflight_locked(uint64_t start, size_t len, s
     bool overlap = false;
     for (const auto& s : inflight_slots_) {
         if (!s.in_use) continue;
-        uint64_t send = s.offset + s.buf.size();
+        uint64_t send = s.offset + s.len;
         if (!(end <= s.offset || start >= send)) {
             overlap = true;
             break;
@@ -200,22 +261,13 @@ bool DiskWriter::drain_overlapping_inflight_locked(uint64_t start, size_t len, s
 #endif
 }
 
-bool DiskWriter::submit_buf_locked(uint64_t offset, std::vector<uint8_t>&& buf, std::string& err) {
-    if (buf.empty()) {
-        release_buf_locked(std::move(buf));
-        return true;
-    }
+bool DiskWriter::submit_raw_locked(uint64_t offset, const uint8_t* data, size_t len, std::string& err) {
+    if (len == 0) return true;
 #ifdef FLOWINGSIDE_HAVE_URING
     if (uring_ok_ && ring_) {
-        if (!drain_cqes_locked(false, err)) {
-            release_buf_locked(std::move(buf));
-            return false;
-        }
+        if (!drain_cqes_locked(false, err)) return false;
         while (in_flight_ + unsubmitted_ >= static_cast<int>(kMaxInFlight)) {
-            if (!drain_cqes_locked(true, err)) {
-                release_buf_locked(std::move(buf));
-                return false;
-            }
+            if (!drain_cqes_locked(true, err)) return false;
         }
 
         size_t slot_idx = kMaxInFlight;
@@ -227,19 +279,31 @@ bool DiskWriter::submit_buf_locked(uint64_t offset, std::vector<uint8_t>&& buf, 
         }
         struct io_uring_sqe* sqe = (slot_idx < kMaxInFlight) ? ::io_uring_get_sqe(ring_.get()) : nullptr;
         if (!sqe && unsubmitted_ > 0) {
-            if (!submit_uring_locked(err)) {
-                release_buf_locked(std::move(buf));
-                return false;
-            }
+            if (!submit_uring_locked(err)) return false;
             sqe = ::io_uring_get_sqe(ring_.get());
         }
         if (sqe && slot_idx < kMaxInFlight) {
             PendingSlot& ps = inflight_slots_[slot_idx];
             ps.offset = offset;
-            ps.buf = std::move(buf);
+            ps.len = len;
             ps.in_use = true;
-            ::io_uring_prep_write(sqe, fd_, ps.buf.data(), static_cast<unsigned>(ps.buf.size()),
-                                  ps.offset);
+            int target_fd = uring_fixed_file_ ? 0 : fd_;
+
+            if (uring_fixed_bufs_ && len <= kFixedBufSize && fixed_buf_free_mask_ != 0) {
+                int fidx = std::countr_zero(fixed_buf_free_mask_);
+                fixed_buf_free_mask_ &= ~(1u << fidx);
+                uint8_t* dst = fixed_slab_.get() + static_cast<size_t>(fidx) * kFixedBufSize;
+                std::memcpy(dst, data, len);
+                ps.fixed_buf_idx = fidx;
+                ::io_uring_prep_write_fixed(sqe, target_fd, dst, static_cast<unsigned>(len), offset, fidx);
+            } else {
+                RawBuf buf = acquire_buf_locked(len);
+                std::memcpy(buf.ptr.get(), data, len);
+                ps.buf = std::move(buf);
+                ps.fixed_buf_idx = -1;
+                ::io_uring_prep_write(sqe, target_fd, ps.buf.ptr.get(), static_cast<unsigned>(len), offset);
+            }
+            if (uring_fixed_file_) sqe->flags |= IOSQE_FIXED_FILE;
             ::io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(static_cast<uintptr_t>(slot_idx + 1)));
             ++unsubmitted_;
             if (unsubmitted_ >= kSubmitBatchThreshold) {
@@ -247,48 +311,48 @@ bool DiskWriter::submit_buf_locked(uint64_t offset, std::vector<uint8_t>&& buf, 
             }
             return true;
         }
-        if (unsubmitted_ > 0 && !submit_uring_locked(err)) {
-            release_buf_locked(std::move(buf));
-            return false;
-        }
-        if (!drain_cqes_locked(true, err)) {
-            release_buf_locked(std::move(buf));
-            return false;
-        }
+        if (unsubmitted_ > 0 && !submit_uring_locked(err)) return false;
+        if (!drain_cqes_locked(true, err)) return false;
         uring_ok_ = false;
     }
 #endif
-    bool ok = pwrite_all_locked(offset, buf.data(), buf.size(), err);
-    release_buf_locked(std::move(buf));
-    return ok;
+    return pwrite_all_locked(offset, data, len, err);
 }
 
-bool DiskWriter::flush_slot_locked(CoalesceSlot& slot, std::string& err) {
-    if (!slot.active || slot.buf.empty()) {
-        slot.active = false;
+bool DiskWriter::flush_slot_locked(size_t idx, std::string& err) {
+    CoalesceSlot& slot = coal_slots_[idx];
+    const uint32_t bit = (1u << idx);
+    if ((active_mask_ & bit) == 0 || slot.len == 0) {
+        active_mask_ &= ~bit;
         slot.start = 0;
-        slot.buf.clear();
+        slot.len = 0;
         return true;
     }
     uint64_t off = slot.start;
-    std::vector<uint8_t> data = std::move(slot.buf);
-    slot.active = false;
+    size_t len = slot.len;
     slot.start = 0;
-    slot.buf = {};
-    return submit_buf_locked(off, std::move(data), err);
+    slot.len = 0;
+    active_mask_ &= ~bit;
+    if (!uring_ok_) {
+        return pwrite_all_locked(off, slot.buf.get(), len, err);
+    }
+    return submit_raw_locked(off, slot.buf.get(), len, err);
 }
 
 bool DiskWriter::flush_all_coalesce_locked(std::string& err) {
-    // Flush in ascending offset order for better sequential disk layout
+    if (active_mask_ == 0) return true;
     std::array<size_t, kMaxCoalesceSlots> active_idx{};
     size_t count = 0;
-    for (size_t i = 0; i < kMaxCoalesceSlots; ++i) {
-        if (coal_slots_[i].active) active_idx[count++] = i;
+    uint32_t m = active_mask_;
+    while (m != 0) {
+        size_t i = static_cast<size_t>(std::countr_zero(m));
+        m &= (m - 1);
+        active_idx[count++] = i;
     }
     std::sort(active_idx.begin(), active_idx.begin() + static_cast<std::ptrdiff_t>(count),
               [&](size_t a, size_t b) { return coal_slots_[a].start < coal_slots_[b].start; });
     for (size_t i = 0; i < count; ++i) {
-        if (!flush_slot_locked(coal_slots_[active_idx[i]], err)) return false;
+        if (!flush_slot_locked(active_idx[i], err)) return false;
     }
     return true;
 }
@@ -302,66 +366,80 @@ bool DiskWriter::write_at(uint64_t offset, const void* data, size_t len, std::st
     }
 
     const auto* bytes = static_cast<const uint8_t*>(data);
-    uint64_t end = offset + len;
+    const uint64_t end = offset + len;
     ++clock_tick_;
 
-    // 1. Check exact append hit & flush any overlapping coalesce slot
+    // 1. Scan only active coalesce slots via bitmask
     size_t append_idx = kMaxCoalesceSlots;
-    size_t free_idx = kMaxCoalesceSlots;
     size_t lru_idx = 0;
     uint64_t lru_tick = UINT64_MAX;
 
-    for (size_t i = 0; i < kMaxCoalesceSlots; ++i) {
+    uint32_t m = active_mask_;
+    while (m != 0) {
+        size_t i = static_cast<size_t>(std::countr_zero(m));
+        m &= (m - 1);
         CoalesceSlot& s = coal_slots_[i];
-        if (!s.active) {
-            if (free_idx == kMaxCoalesceSlots) free_idx = i;
-            continue;
-        }
         if (s.tick < lru_tick) {
             lru_tick = s.tick;
             lru_idx = i;
         }
-        uint64_t s_end = s.start + s.buf.size();
+        uint64_t s_end = s.start + s.len;
         if (s_end == offset) {
             append_idx = i;
         } else if (!(end <= s.start || offset >= s_end)) {
-            if (!flush_slot_locked(s, err)) return false;
-            if (free_idx == kMaxCoalesceSlots) free_idx = i;
+            if (!flush_slot_locked(i, err)) return false;
         }
     }
+
+    const size_t active_cnt = static_cast<size_t>(std::popcount(active_mask_));
+    const size_t flush_limit = (active_cnt > 4) ? kMultiStreamFlushLimit : kCoalesceLimit;
 
     if (append_idx < kMaxCoalesceSlots) {
         CoalesceSlot& s = coal_slots_[append_idx];
         s.tick = clock_tick_;
-        if (s.buf.size() + len <= kCoalesceLimit) {
-            s.buf.insert(s.buf.end(), bytes, bytes + len);
-            if (s.buf.size() == kCoalesceLimit) {
-                return flush_slot_locked(s, err);
-            }
+        if (s.len + len < flush_limit) {
+            std::memcpy(s.buf.get() + s.len, bytes, len);
+            s.len += len;
             return true;
         }
-        if (!flush_slot_locked(s, err)) return false;
-        if (free_idx == kMaxCoalesceSlots) free_idx = append_idx;
+        if (!uring_ok_) {
+            // Single zero-copy scatter-gather pwritev syscall for buffered prefix + incoming tail
+            uint64_t off = s.start;
+            size_t slen = s.len;
+            s.start = 0;
+            s.len = 0;
+            active_mask_ &= ~(1u << append_idx);
+            return pwritev2_all_locked(off, s.buf.get(), slen, bytes, len, err);
+        }
+        if (s.len + len <= kCoalesceLimit) {
+            std::memcpy(s.buf.get() + s.len, bytes, len);
+            s.len += len;
+            return flush_slot_locked(append_idx, err);
+        }
+        if (!flush_slot_locked(append_idx, err)) return false;
     }
 
     if (!drain_overlapping_inflight_locked(offset, len, err)) return false;
 
-    // 2. Large writes bypass coalescing using a pooled buffer (assign avoids zero-fill)
-    if (len >= kCoalesceLimit) {
-        std::vector<uint8_t> buf = acquire_buf_locked(len);
-        buf.assign(bytes, bytes + len);
-        return submit_buf_locked(offset, std::move(buf), err);
+    // 2. Large writes bypass coalescing completely (zero-copy pwrite when !uring_ok_)
+    if (len >= flush_limit) {
+        return submit_raw_locked(offset, bytes, len, err);
     }
 
-    // 3. Buffer into a free slot (or evict LRU slot)
-    size_t target = (free_idx < kMaxCoalesceSlots) ? free_idx : lru_idx;
+    // 3. Buffer into a free slot (O(1) countr_zero) or evict LRU slot
+    size_t target = (active_mask_ != 0xFFFFFFFFu)
+                        ? static_cast<size_t>(std::countr_zero(~active_mask_))
+                        : lru_idx;
+    if ((active_mask_ & (1u << target)) != 0) {
+        if (!flush_slot_locked(target, err)) return false;
+    }
     CoalesceSlot& s = coal_slots_[target];
-    if (s.active && !flush_slot_locked(s, err)) return false;
-    s.buf = acquire_buf_locked(kCoalesceLimit);
-    s.buf.assign(bytes, bytes + len);
+    if (!s.buf) s.buf = std::make_unique<uint8_t[]>(kCoalesceLimit);
+    std::memcpy(s.buf.get(), bytes, len);
     s.start = offset;
+    s.len = len;
     s.tick = clock_tick_;
-    s.active = true;
+    active_mask_ |= (1u << target);
     return true;
 }
 
@@ -379,9 +457,19 @@ bool DiskWriter::close(std::string& err) {
     if (ok) ok = drain_cqes_locked(true, err);
 #ifdef FLOWINGSIDE_HAVE_URING
     if (ring_) {
+        if (uring_fixed_bufs_) {
+            ::io_uring_unregister_buffers(ring_.get());
+            uring_fixed_bufs_ = false;
+            fixed_buf_free_mask_ = 0;
+        }
+        if (uring_fixed_file_) {
+            ::io_uring_unregister_files(ring_.get());
+            uring_fixed_file_ = false;
+        }
         ::io_uring_queue_exit(ring_.get());
         ring_.reset();
     }
+    fixed_slab_.reset();
     in_flight_ = 0;
     unsubmitted_ = 0;
 #endif
@@ -395,6 +483,7 @@ bool DiskWriter::close(std::string& err) {
     }
     ::close(fd_);
     fd_ = -1;
+    active_mask_ = 0;
     free_bufs_.clear();
     return ok;
 }

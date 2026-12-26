@@ -2,6 +2,7 @@
 #include "common.hpp"
 
 #include <curl/curl.h>
+#include <fcntl.h>
 #define OPENSSL_SUPPRESS_DEPRECATED
 #include <openssl/aes.h>
 #include <openssl/evp.h>
@@ -14,8 +15,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <emmintrin.h>
+#include <wmmintrin.h>
+#define FS_HAVE_X86_AESNI_DISPATCH 1
+#endif
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +33,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
@@ -164,8 +174,163 @@ bool hex_to_bytes16(const std::string& hex_in, uint8_t out[16]) {
     return true;
 }
 
-bool aes128_cbc_decrypt(std::string_view cipher, const uint8_t key[16], const uint8_t iv[16], std::string& plain) {
-    if (cipher.empty() || (cipher.size() % 16) != 0) return false;
+#ifdef FS_HAVE_X86_AESNI_DISPATCH
+bool has_aesni_runtime() {
+    static const bool supported = []() {
+        unsigned int a = 0, b = 0, c = 0, d = 0;
+        if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+        return (c & (1u << 25)) != 0;
+    }();
+    return supported;
+}
+
+__attribute__((target("aes,sse2")))
+inline __m128i aes128_expand_step(__m128i key, __m128i keygened) {
+    keygened = _mm_shuffle_epi32(keygened, _MM_SHUFFLE(3, 3, 3, 3));
+    key = _mm_xor_si128(key, _mm_slli_si128(key, 4));
+    key = _mm_xor_si128(key, _mm_slli_si128(key, 4));
+    key = _mm_xor_si128(key, _mm_slli_si128(key, 4));
+    return _mm_xor_si128(key, keygened);
+}
+
+__attribute__((target("aes,sse2")))
+void aes128_dec_keys_aesni(const uint8_t key[16], __m128i dk[11]) {
+    __m128i ek[11];
+    ek[0] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key));
+    ek[1] = aes128_expand_step(ek[0], _mm_aeskeygenassist_si128(ek[0], 0x01));
+    ek[2] = aes128_expand_step(ek[1], _mm_aeskeygenassist_si128(ek[1], 0x02));
+    ek[3] = aes128_expand_step(ek[2], _mm_aeskeygenassist_si128(ek[2], 0x04));
+    ek[4] = aes128_expand_step(ek[3], _mm_aeskeygenassist_si128(ek[3], 0x08));
+    ek[5] = aes128_expand_step(ek[4], _mm_aeskeygenassist_si128(ek[4], 0x10));
+    ek[6] = aes128_expand_step(ek[5], _mm_aeskeygenassist_si128(ek[5], 0x20));
+    ek[7] = aes128_expand_step(ek[6], _mm_aeskeygenassist_si128(ek[6], 0x40));
+    ek[8] = aes128_expand_step(ek[7], _mm_aeskeygenassist_si128(ek[7], 0x80));
+    ek[9] = aes128_expand_step(ek[8], _mm_aeskeygenassist_si128(ek[8], 0x1B));
+    ek[10] = aes128_expand_step(ek[9], _mm_aeskeygenassist_si128(ek[9], 0x36));
+    dk[0] = ek[10];
+    for (int i = 1; i < 10; ++i) dk[i] = _mm_aesimc_si128(ek[10 - i]);
+    dk[10] = ek[0];
+}
+
+__attribute__((target("aes,sse2")))
+void aes128_cbc_dec_range_aesni(const uint8_t* in, uint8_t* out, size_t nbytes,
+                                const __m128i dk[11], const uint8_t iv_bytes[16]) {
+    const size_t blocks = nbytes / 16;
+    __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iv_bytes));
+    size_t i = 0;
+    for (; i + 8 <= blocks; i += 8) {
+        const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + (i + 0) * 16));
+        const __m128i c1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + (i + 1) * 16));
+        const __m128i c2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + (i + 2) * 16));
+        const __m128i c3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + (i + 3) * 16));
+        const __m128i c4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + (i + 4) * 16));
+        const __m128i c5 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + (i + 5) * 16));
+        const __m128i c6 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + (i + 6) * 16));
+        const __m128i c7 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + (i + 7) * 16));
+
+        __m128i m0 = _mm_xor_si128(c0, dk[0]);
+        __m128i m1 = _mm_xor_si128(c1, dk[0]);
+        __m128i m2 = _mm_xor_si128(c2, dk[0]);
+        __m128i m3 = _mm_xor_si128(c3, dk[0]);
+        __m128i m4 = _mm_xor_si128(c4, dk[0]);
+        __m128i m5 = _mm_xor_si128(c5, dk[0]);
+        __m128i m6 = _mm_xor_si128(c6, dk[0]);
+        __m128i m7 = _mm_xor_si128(c7, dk[0]);
+
+        for (int r = 1; r < 10; ++r) {
+            m0 = _mm_aesdec_si128(m0, dk[r]);
+            m1 = _mm_aesdec_si128(m1, dk[r]);
+            m2 = _mm_aesdec_si128(m2, dk[r]);
+            m3 = _mm_aesdec_si128(m3, dk[r]);
+            m4 = _mm_aesdec_si128(m4, dk[r]);
+            m5 = _mm_aesdec_si128(m5, dk[r]);
+            m6 = _mm_aesdec_si128(m6, dk[r]);
+            m7 = _mm_aesdec_si128(m7, dk[r]);
+        }
+
+        m0 = _mm_xor_si128(_mm_aesdeclast_si128(m0, dk[10]), prev);
+        m1 = _mm_xor_si128(_mm_aesdeclast_si128(m1, dk[10]), c0);
+        m2 = _mm_xor_si128(_mm_aesdeclast_si128(m2, dk[10]), c1);
+        m3 = _mm_xor_si128(_mm_aesdeclast_si128(m3, dk[10]), c2);
+        m4 = _mm_xor_si128(_mm_aesdeclast_si128(m4, dk[10]), c3);
+        m5 = _mm_xor_si128(_mm_aesdeclast_si128(m5, dk[10]), c4);
+        m6 = _mm_xor_si128(_mm_aesdeclast_si128(m6, dk[10]), c5);
+        m7 = _mm_xor_si128(_mm_aesdeclast_si128(m7, dk[10]), c6);
+        prev = c7;
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (i + 0) * 16), m0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (i + 1) * 16), m1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (i + 2) * 16), m2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (i + 3) * 16), m3);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (i + 4) * 16), m4);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (i + 5) * 16), m5);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (i + 6) * 16), m6);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (i + 7) * 16), m7);
+    }
+    for (; i < blocks; ++i) {
+        const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i * 16));
+        __m128i m = _mm_xor_si128(c, dk[0]);
+        for (int r = 1; r < 10; ++r) m = _mm_aesdec_si128(m, dk[r]);
+        m = _mm_xor_si128(_mm_aesdeclast_si128(m, dk[10]), prev);
+        prev = c;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i * 16), m);
+    }
+}
+
+void aes128_cbc_dec_parallel_aesni(const uint8_t* in, uint8_t* out, size_t nbytes,
+                                   const uint8_t key[16], const uint8_t iv[16]) {
+    __m128i dk[11];
+    aes128_dec_keys_aesni(key, dk);
+
+    const int nthreads = (nbytes >= 4ULL * 1024 * 1024) ? std::min(4, cpu_count()) : 1;
+    if (nthreads <= 1) {
+        aes128_cbc_dec_range_aesni(in, out, nbytes, dk, iv);
+        return;
+    }
+
+    const size_t chunk = (nbytes / static_cast<size_t>(nthreads)) & ~size_t(15);
+    uint8_t ivs[4][16];
+    std::memcpy(ivs[0], iv, 16);
+    for (int t = 1; t < nthreads; ++t) {
+        std::memcpy(ivs[t], in + static_cast<size_t>(t) * chunk - 16, 16);
+    }
+
+    std::vector<std::thread> ths;
+    ths.reserve(static_cast<size_t>(nthreads - 1));
+    for (int t = 1; t < nthreads; ++t) {
+        size_t off = static_cast<size_t>(t) * chunk;
+        size_t sz = (t == nthreads - 1) ? (nbytes - off) : chunk;
+        ths.emplace_back([in, out, off, sz, &dk, &ivs, t]() {
+            aes128_cbc_dec_range_aesni(in + off, out + off, sz, dk, ivs[t]);
+        });
+    }
+    aes128_cbc_dec_range_aesni(in, out, chunk, dk, ivs[0]);
+    for (auto& th : ths) th.join();
+}
+#endif
+
+bool strip_pkcs7_padding(std::string& plain) {
+    if (plain.empty()) return false;
+    unsigned char pad = static_cast<unsigned char>(plain.back());
+    if (pad == 0 || pad > 16 || pad > plain.size()) return false;
+    for (size_t i = plain.size() - pad; i < plain.size(); ++i) {
+        if (static_cast<unsigned char>(plain[i]) != pad) return false;
+    }
+    plain.resize(plain.size() - pad);
+    return true;
+}
+
+bool aes128_cbc_decrypt_raw(const uint8_t* in, uint8_t* out, size_t nbytes,
+                            const uint8_t key[16], const uint8_t iv[16], size_t& out_len) {
+    out_len = 0;
+    if (nbytes == 0 || (nbytes % 16) != 0) return false;
+#ifdef FS_HAVE_X86_AESNI_DISPATCH
+    if (has_aesni_runtime()) {
+        aes128_cbc_dec_parallel_aesni(in, out, nbytes, key, iv);
+        out_len = nbytes;
+        return true;
+    }
+#endif
 #if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
     static const bool evp_engine_hijacked = []() {
 #if !defined(OPENSSL_NO_ENGINE) && !defined(OPENSSL_NO_DEPRECATED_3_0)
@@ -181,36 +346,28 @@ bool aes128_cbc_decrypt(std::string_view cipher, const uint8_t key[16], const ui
         static EVP_CIPHER* const s_cipher = EVP_CIPHER_fetch(nullptr, "AES-128-CBC", "provider=default");
         thread_local EVP_CIPHER_CTX* t_ctx = EVP_CIPHER_CTX_new();
         if (s_cipher && t_ctx) {
-            plain.resize(cipher.size());
             int out1 = 0;
             int out2 = 0;
             if (EVP_DecryptInit_ex2(t_ctx, s_cipher, key, iv, nullptr) == 1 &&
-                EVP_DecryptUpdate(t_ctx, reinterpret_cast<unsigned char*>(plain.data()), &out1,
-                                  reinterpret_cast<const unsigned char*>(cipher.data()),
-                                  static_cast<int>(cipher.size())) == 1 &&
-                EVP_DecryptFinal_ex(t_ctx, reinterpret_cast<unsigned char*>(plain.data()) + out1, &out2) == 1) {
-                plain.resize(static_cast<size_t>(out1 + out2));
+                EVP_DecryptUpdate(t_ctx, out, &out1, in, static_cast<int>(nbytes)) == 1 &&
+                EVP_DecryptFinal_ex(t_ctx, out + out1, &out2) == 1) {
+                out_len = static_cast<size_t>(out1 + out2);
                 return true;
             }
-            plain.clear();
             return false;
         }
     }
 #elif !defined(LIBRESSL_VERSION_NUMBER)
     thread_local EVP_CIPHER_CTX* t_ctx = EVP_CIPHER_CTX_new();
     if (t_ctx) {
-        plain.resize(cipher.size());
         int out1 = 0;
         int out2 = 0;
         if (EVP_DecryptInit_ex(t_ctx, EVP_aes_128_cbc(), nullptr, key, iv) == 1 &&
-            EVP_DecryptUpdate(t_ctx, reinterpret_cast<unsigned char*>(plain.data()), &out1,
-                              reinterpret_cast<const unsigned char*>(cipher.data()),
-                              static_cast<int>(cipher.size())) == 1 &&
-            EVP_DecryptFinal_ex(t_ctx, reinterpret_cast<unsigned char*>(plain.data()) + out1, &out2) == 1) {
-            plain.resize(static_cast<size_t>(out1 + out2));
+            EVP_DecryptUpdate(t_ctx, out, &out1, in, static_cast<int>(nbytes)) == 1 &&
+            EVP_DecryptFinal_ex(t_ctx, out + out1, &out2) == 1) {
+            out_len = static_cast<size_t>(out1 + out2);
             return true;
         }
-        plain.clear();
         return false;
     }
 #endif
@@ -218,16 +375,85 @@ bool aes128_cbc_decrypt(std::string_view cipher, const uint8_t key[16], const ui
     if (AES_set_decrypt_key(key, 128, &dec_key) != 0) return false;
     uint8_t iv_mut[16];
     std::memcpy(iv_mut, iv, 16);
-    plain.resize(cipher.size());
-    AES_cbc_encrypt(reinterpret_cast<const unsigned char*>(cipher.data()),
-                    reinterpret_cast<unsigned char*>(plain.data()),
-                    cipher.size(), &dec_key, iv_mut, AES_DECRYPT);
-    unsigned char pad = static_cast<unsigned char>(plain.back());
-    if (pad == 0 || pad > 16 || pad > plain.size()) return false;
-    for (size_t i = plain.size() - pad; i < plain.size(); ++i) {
-        if (static_cast<unsigned char>(plain[i]) != pad) return false;
+    AES_cbc_encrypt(in, out, nbytes, &dec_key, iv_mut, AES_DECRYPT);
+    out_len = nbytes;
+    return true;
+}
+
+bool aes128_cbc_decrypt_in_place_impl(std::string& buf, const uint8_t key[16], const uint8_t iv[16]) {
+    if (buf.empty() || (buf.size() % 16) != 0) return false;
+    const size_t nbytes = buf.size();
+    size_t out_len = 0;
+    auto* ptr = reinterpret_cast<uint8_t*>(buf.data());
+    bool used_nopad = false;
+#ifdef FS_HAVE_X86_AESNI_DISPATCH
+    used_nopad = has_aesni_runtime();
+#endif
+    if (!aes128_cbc_decrypt_raw(ptr, ptr, nbytes, key, iv, out_len)) {
+        buf.clear();
+        return false;
     }
-    plain.resize(plain.size() - pad);
+    buf.resize(out_len);
+    if (used_nopad || out_len == nbytes) {
+#if !defined(LIBRESSL_VERSION_NUMBER)
+        if (!used_nopad && out_len < nbytes) return true;
+#endif
+        if (!strip_pkcs7_padding(buf)) {
+            buf.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool aes128_cbc_decrypt(std::string_view cipher, const uint8_t key[16], const uint8_t iv[16], std::string& plain) {
+    if (cipher.empty() || (cipher.size() % 16) != 0) return false;
+    const size_t nbytes = cipher.size();
+    bool ok = false;
+    bool used_nopad = false;
+#ifdef FS_HAVE_X86_AESNI_DISPATCH
+    used_nopad = has_aesni_runtime();
+#endif
+#if defined(__cpp_lib_string_resize_and_overwrite) && __cpp_lib_string_resize_and_overwrite >= 202110L
+    plain.resize_and_overwrite(nbytes, [&](char* out, size_t cap) -> size_t {
+        size_t out_len = 0;
+        ok = aes128_cbc_decrypt_raw(reinterpret_cast<const uint8_t*>(cipher.data()),
+                                    reinterpret_cast<uint8_t*>(out),
+                                    cap, key, iv, out_len);
+        return ok ? out_len : 0;
+    });
+#else
+    plain.resize(nbytes);
+    size_t out_len = 0;
+    ok = aes128_cbc_decrypt_raw(reinterpret_cast<const uint8_t*>(cipher.data()),
+                                reinterpret_cast<uint8_t*>(plain.data()),
+                                nbytes, key, iv, out_len);
+    if (ok) plain.resize(out_len);
+#endif
+    if (!ok) {
+        plain.clear();
+        return false;
+    }
+    if (used_nopad || plain.size() == nbytes) {
+        if (!strip_pkcs7_padding(plain)) {
+            plain.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool write_all_fd(int fd, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = ::write(fd, p + done, len - done);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return false;
+        }
+        done += static_cast<size_t>(w);
+    }
     return true;
 }
 
@@ -261,6 +487,10 @@ bool run_ffmpeg_remux(const std::vector<std::string>& args, std::string& err) {
 
 bool aes128_cbc_decrypt_bytes(std::string_view cipher, const uint8_t key[16], const uint8_t iv[16], std::string& plain) {
     return aes128_cbc_decrypt(cipher, key, iv, plain);
+}
+
+bool aes128_cbc_decrypt_inplace(std::string& buf, const uint8_t key[16], const uint8_t iv[16]) {
+    return aes128_cbc_decrypt_in_place_impl(buf, key, iv);
 }
 
 bool parse_hls_playlist(const std::string& content, const std::string& base_url,
@@ -736,50 +966,78 @@ bool StreamEngine::download_track_segments(int64_t task_id,
         total_dl_bytes.fetch_add(resume_offset);
     }
 
-    std::fstream track_stream;
-    std::ios::openmode mode = std::ios::binary | std::ios::out |
-                              ((resume_offset > 0) ? std::ios::in : std::ios::trunc);
-    track_stream.open(track_out, mode);
-    if (!track_stream.is_open()) {
+    int open_flags = O_WRONLY | O_CREAT | O_CLOEXEC | ((resume_offset > 0) ? 0 : O_TRUNC);
+    int track_fd = ::open(track_out.c_str(), open_flags, 0644);
+    if (track_fd < 0) {
         err = "Failed to open track output " + track_out.string();
         return false;
     }
     if (resume_offset > 0) {
-        std::filesystem::resize_file(track_out, resume_offset, ec);
-        track_stream.seekp(static_cast<std::streamoff>(resume_offset));
+        if (::ftruncate(track_fd, static_cast<off_t>(resume_offset)) != 0 ||
+            ::lseek(track_fd, static_cast<off_t>(resume_offset), SEEK_SET) < 0) {
+            ::close(track_fd);
+            err = "Failed seeking track output " + track_out.string();
+            return false;
+        }
     }
+    uint64_t track_pos = resume_offset;
+
+    struct TrackFdGuard {
+        int fd = -1;
+        ~TrackFdGuard() { if (fd >= 0) ::close(fd); }
+    } track_guard{track_fd};
 
     constexpr size_t kMaxReorderMemBytes = 32ULL * 1024 * 1024;
     size_t reorder_mem_bytes = 0;
     std::vector<char> copy_buf;
+    std::vector<std::string> buf_pool;
+    buf_pool.reserve(16);
+
+    auto recycle_buf = [&](std::string&& b) {
+        if (buf_pool.size() < 16 && b.capacity() <= 8ULL * 1024 * 1024) {
+            b.clear();
+            buf_pool.push_back(std::move(b));
+        }
+    };
 
     auto drain_contiguous = [&]() -> bool {
         while (write_cursor < jobs.size() && jobs[write_cursor].done) {
             SegJob& j = jobs[write_cursor];
             if (j.spilled) {
-                std::ifstream in(j.part_path, std::ios::binary);
-                if (!in.is_open()) {
+                int in_fd = ::open(j.part_path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (in_fd < 0) {
                     err = "Failed reading spilled segment " + j.part_path.string();
                     return false;
                 }
                 if (copy_buf.empty()) copy_buf.resize(256 * 1024);
-                while (in.good()) {
-                    in.read(copy_buf.data(), static_cast<std::streamsize>(copy_buf.size()));
-                    std::streamsize n = in.gcount();
-                    if (n > 0) track_stream.write(copy_buf.data(), n);
+                while (true) {
+                    ssize_t n = ::read(in_fd, copy_buf.data(), copy_buf.size());
+                    if (n == 0) break;
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        ::close(in_fd);
+                        err = "Failed reading spilled segment " + j.part_path.string();
+                        return false;
+                    }
+                    if (!write_all_fd(track_guard.fd, copy_buf.data(), static_cast<size_t>(n))) {
+                        ::close(in_fd);
+                        err = "Failed writing track output " + track_out.string();
+                        return false;
+                    }
+                    track_pos += static_cast<uint64_t>(n);
                 }
-                in.close();
+                ::close(in_fd);
                 std::filesystem::remove(j.part_path, ec);
                 j.spilled = false;
             } else if (!j.ready_data.empty()) {
-                track_stream.write(j.ready_data.data(), static_cast<std::streamsize>(j.ready_data.size()));
-                reorder_mem_bytes -= j.ready_data.size();
-                j.ready_data.clear();
-                j.ready_data.shrink_to_fit();
-            }
-            if (!track_stream.good()) {
-                err = "Failed writing track output " + track_out.string();
-                return false;
+                size_t sz = j.ready_data.size();
+                if (!write_all_fd(track_guard.fd, j.ready_data.data(), sz)) {
+                    err = "Failed writing track output " + track_out.string();
+                    return false;
+                }
+                track_pos += sz;
+                reorder_mem_bytes -= sz;
+                recycle_buf(std::move(j.ready_data));
             }
             j.written = true;
             ++write_cursor;
@@ -818,6 +1076,10 @@ bool StreamEngine::download_track_segments(int64_t task_id,
             e = curl_easy_init();
         }
         if (!e) return false;
+        if (j.buf.empty() && !buf_pool.empty()) {
+            j.buf = std::move(buf_pool.back());
+            buf_pool.pop_back();
+        }
         j.buf.clear();
         j.easy = e;
         direct_.configure_easy(e, j.seg->uri, true);
@@ -867,7 +1129,6 @@ bool StreamEngine::download_track_segments(int64_t task_id,
             j->easy = nullptr;
 
             if (rc == CURLE_OK && code >= 200 && code < 300 && !j->buf.empty()) {
-                std::string final_data;
                 if (j->seg->key_method == "aes-128") {
                     uint8_t iv[16] = {};
                     if (!j->seg->iv_hex.empty()) {
@@ -882,15 +1143,13 @@ bool StreamEngine::download_track_segments(int64_t task_id,
                             iv[15 - b] = static_cast<uint8_t>((seq >> (b * 8)) & 0xFF);
                         }
                     }
-                    if (!aes128_cbc_decrypt(j->buf, key_cache[j->seg->key_uri].data(), iv, final_data)) {
+                    if (!aes128_cbc_decrypt_inplace(j->buf, key_cache[j->seg->key_uri].data(), iv)) {
                         err = "AES-128-CBC segment decryption failed";
                         failed = true;
                         break;
                     }
-                    j->buf.clear();
-                } else {
-                    final_data = std::move(j->buf);
                 }
+                std::string final_data = std::move(j->buf);
 
                 size_t sz = final_data.size();
                 if (j == &jobs[write_cursor] || reorder_mem_bytes + sz <= kMaxReorderMemBytes) {
@@ -906,6 +1165,7 @@ bool StreamEngine::download_track_segments(int64_t task_id,
                     }
                     out.write(final_data.data(), static_cast<std::streamsize>(sz));
                     out.close();
+                    recycle_buf(std::move(final_data));
                     j->spilled = true;
                 }
                 j->done = true;
@@ -951,23 +1211,24 @@ bool StreamEngine::download_track_segments(int64_t task_id,
                     }
                 }
             }
-            track_stream.flush();
-            uint64_t pos = static_cast<uint64_t>(std::max<std::streamoff>(0, track_stream.tellp()));
-            track_stream.close();
+            ::close(track_guard.fd);
+            track_guard.fd = -1;
             std::ofstream cout(cursor_path, std::ios::trunc);
-            if (cout.is_open()) cout << write_cursor << " " << pos << "\n";
+            if (cout.is_open()) cout << write_cursor << " " << track_pos << "\n";
         } else {
-            track_stream.close();
+            ::close(track_guard.fd);
+            track_guard.fd = -1;
         }
         return false;
     }
 
     if (!drain_contiguous()) {
-        track_stream.close();
+        ::close(track_guard.fd);
+        track_guard.fd = -1;
         return false;
     }
-    track_stream.flush();
-    track_stream.close();
+    ::close(track_guard.fd);
+    track_guard.fd = -1;
     std::filesystem::remove(cursor_path, ec);
     return true;
 }
@@ -1062,15 +1323,40 @@ bool StreamEngine::download(const TaskRecord& task,
         }
     });
 
-    std::vector<std::filesystem::path> track_files;
-    bool ok = true;
+    std::vector<std::filesystem::path> track_files(selected.size());
     for (size_t i = 0; i < selected.size(); ++i) {
-        std::filesystem::path tf = seg_dir / ("track_" + std::to_string(i) + ".bin");
-        if (!download_track_segments(task.id, selected[i], tf, seg_dir, pause_flag, cancel_flag, dl_bytes, err)) {
-            ok = false;
-            break;
+        track_files[i] = seg_dir / ("track_" + std::to_string(i) + ".bin");
+    }
+
+    bool ok = true;
+    if (selected.size() <= 1) {
+        if (!selected.empty()) {
+            ok = download_track_segments(task.id, selected[0], track_files[0], seg_dir, pause_flag, cancel_flag, dl_bytes, err);
         }
-        track_files.push_back(tf);
+    } else {
+        std::atomic<bool> any_fail{false};
+        std::mutex err_mu;
+        std::string first_err;
+        std::vector<std::thread> t_threads;
+        t_threads.reserve(selected.size());
+        for (size_t i = 0; i < selected.size(); ++i) {
+            t_threads.emplace_back([&, i]() {
+                std::string terr;
+                if (!download_track_segments(task.id, selected[i], track_files[i], seg_dir,
+                                             pause_flag, cancel_flag, dl_bytes, terr)) {
+                    any_fail.store(true);
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (first_err.empty()) first_err = std::move(terr);
+                }
+            });
+        }
+        for (auto& th : t_threads) {
+            if (th.joinable()) th.join();
+        }
+        if (any_fail.load()) {
+            ok = false;
+            err = std::move(first_err);
+        }
     }
 
     monitor_run.store(false);

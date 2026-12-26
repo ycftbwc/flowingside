@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -85,7 +86,18 @@ SftpUrl parse_sftp_url(const std::string& url) {
     return u;
 }
 
-int connect_tcp(const std::string& host, int port, std::string& resolved_ip, std::string& err) {
+struct ResolvedEndpoint {
+    sockaddr_storage addr {};
+    socklen_t addrlen = 0;
+    int family = AF_UNSPEC;
+    int socktype = SOCK_STREAM;
+    int protocol = 0;
+    std::string ip;
+    bool valid = false;
+};
+
+ResolvedEndpoint resolve_tcp_endpoint(const std::string& host, int port, std::string& err) {
+    ResolvedEndpoint ep;
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -94,24 +106,36 @@ int connect_tcp(const std::string& host, int port, std::string& resolved_ip, std
     int rc = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res);
     if (rc != 0 || !res) {
         err = std::string("DNS failed: ") + gai_strerror(rc);
-        return -1;
+        return ep;
     }
-    int sock = -1;
-    for (auto* p = res; p; p = p->ai_next) {
-        sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-        if (sock < 0) continue;
-        if (::connect(sock, p->ai_addr, p->ai_addrlen) == 0) {
-            char buf[INET6_ADDRSTRLEN] = {};
-            ::getnameinfo(p->ai_addr, p->ai_addrlen, buf, sizeof(buf), nullptr, 0, NI_NUMERICHOST);
-            resolved_ip = buf;
-            break;
-        }
-        ::close(sock);
-        sock = -1;
-    }
+    std::memcpy(&ep.addr, res->ai_addr, res->ai_addrlen);
+    ep.addrlen = res->ai_addrlen;
+    ep.family = res->ai_family;
+    ep.socktype = res->ai_socktype;
+    ep.protocol = res->ai_protocol;
+    char buf[INET6_ADDRSTRLEN] = {};
+    ::getnameinfo(res->ai_addr, res->ai_addrlen, buf, sizeof(buf), nullptr, 0, NI_NUMERICHOST);
+    ep.ip = buf;
+    ep.valid = true;
     ::freeaddrinfo(res);
-    if (sock < 0) err = "TCP connect failed to " + host + ":" + port_s;
-    return sock;
+    return ep;
+}
+
+int connect_tcp_resolved(const ResolvedEndpoint& ep, const std::string& host, int port, std::string& err) {
+    int sock = ::socket(ep.family, ep.socktype, ep.protocol);
+    if (sock >= 0 && ::connect(sock, reinterpret_cast<const sockaddr*>(&ep.addr), ep.addrlen) == 0) {
+        return sock;
+    }
+    if (sock >= 0) ::close(sock);
+    err = "TCP connect failed to " + host + ":" + std::to_string(port);
+    return -1;
+}
+
+int connect_tcp(const std::string& host, int port, std::string& resolved_ip, std::string& err) {
+    ResolvedEndpoint ep = resolve_tcp_endpoint(host, port, err);
+    if (!ep.valid) return -1;
+    resolved_ip = ep.ip;
+    return connect_tcp_resolved(ep, host, port, err);
 }
 
 struct SftpConn {
@@ -132,16 +156,25 @@ struct SftpConn {
     }
 };
 
-bool open_sftp_conn(const SftpUrl& u, SftpConn& c, std::string& err) {
-    c.sock = connect_tcp(u.host, u.port, c.resolved_ip, err);
+bool open_sftp_conn(const SftpUrl& u, SftpConn& c, std::string& err, const ResolvedEndpoint* cached_ep = nullptr) {
+    if (cached_ep && cached_ep->valid) {
+        c.resolved_ip = cached_ep->ip;
+        c.sock = connect_tcp_resolved(*cached_ep, u.host, u.port, err);
+    } else {
+        c.sock = connect_tcp(u.host, u.port, c.resolved_ip, err);
+    }
     if (c.sock < 0) return false;
-    tune_tcp_socket(c.sock, 2 * 1024 * 1024, 0);
+    tune_tcp_socket(c.sock, 4 * 1024 * 1024, 0);
 
     c.session = libssh2_session_init();
     if (!c.session) { err = "libssh2_session_init failed"; return false; }
     libssh2_session_set_blocking(c.session, 1);
     libssh2_session_set_timeout(c.session, 30000);
     libssh2_session_flag(c.session, LIBSSH2_FLAG_COMPRESS, 0);
+    static constexpr const char kFastCiphers[] =
+        "aes128-gcm@openssh.com,chacha20-poly1305@openssh.com,aes128-ctr,aes256-gcm@openssh.com,aes256-ctr";
+    libssh2_session_method_pref(c.session, LIBSSH2_METHOD_CRYPT_CS, kFastCiphers);
+    libssh2_session_method_pref(c.session, LIBSSH2_METHOD_CRYPT_SC, kFastCiphers);
 
     if (libssh2_session_handshake(c.session, c.sock) != 0) {
         char* msg = nullptr;
@@ -358,17 +391,35 @@ bool SftpEngine::download(const TaskRecord& task,
         segs.emplace_back(0, 0, 0, total_size > 0 ? total_size - 1 : UINT64_MAX, false);
     }
 
+    std::string dns_err;
+    ResolvedEndpoint resolved_ep = resolve_tcp_endpoint(su.host, su.port, dns_err);
+
     std::atomic<bool> failed{false};
     std::string fail_msg;
     std::mutex err_mu;
+    std::mutex done_mu;
+    std::condition_variable done_cv;
 
     int num_workers = (total_size >= kMultiThreshold) ? std::min<int>(kMaxConns, static_cast<int>(segs.size())) : 1;
+    std::atomic<int> active_workers{num_workers};
     std::vector<std::thread> threads;
 
     auto worker_fn = [&](int worker_idx) {
+        struct WorkerFinishGuard {
+            std::atomic<int>& active;
+            std::mutex& mu;
+            std::condition_variable& cv;
+            ~WorkerFinishGuard() {
+                if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    cv.notify_all();
+                }
+            }
+        } finish_guard{active_workers, done_mu, done_cv};
+
         SftpConn conn;
         std::string werr;
-        if (!open_sftp_conn(su, conn, werr)) {
+        if (!open_sftp_conn(su, conn, werr, resolved_ep.valid ? &resolved_ep : nullptr)) {
             if (worker_idx == 0) {
                 std::lock_guard<std::mutex> lk(err_mu);
                 fail_msg = werr;
@@ -386,8 +437,8 @@ bool SftpEngine::download(const TaskRecord& task,
             return;
         }
 
-        // 480,000 bytes = 16 * 30,000 (aligned to libssh2 MAX_SFTP_READ_SIZE)
-        std::vector<char> buf(480000);
+        // 1,020,000 bytes = 34 * 30,000 (aligned to libssh2 MAX_SFTP_READ_SIZE)
+        std::vector<char> buf(1020000);
         while (!pause_flag.load() && !cancel_flag.load() && !failed.load()) {
             SegState* seg = nullptr;
             uint64_t cur_pos = 0;
@@ -518,8 +569,13 @@ bool SftpEngine::download(const TaskRecord& task,
             }
             last_ckpt = now;
         }
-        if (!any_alive || pause_flag.load() || cancel_flag.load() || failed.load()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!any_alive || pause_flag.load() || cancel_flag.load() || failed.load() ||
+            active_workers.load(std::memory_order_acquire) <= 0) break;
+        std::unique_lock<std::mutex> dlk(done_mu);
+        done_cv.wait_for(dlk, std::chrono::milliseconds(100), [&] {
+            return active_workers.load(std::memory_order_acquire) <= 0 ||
+                   pause_flag.load() || cancel_flag.load() || failed.load();
+        });
     }
 
     for (auto& t : threads) {
