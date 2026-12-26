@@ -2,6 +2,14 @@
 
 All notable changes to `flowingside` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Expanded project documentation with a command reference, troubleshooting guide, and contribution workflow.
+
+### Changed
+- Improved README navigation and release discoverability.
+
 ## [2.0.0] - 2026-12-20
 
 ### Added

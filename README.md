@@ -4,6 +4,20 @@
 
 Paste a link or `.torrent`, press Enter, and get your terminal back right away — `flowingside` runs in the background and exits cleanly as soon as your downloads finish.
 
+[![CI & Release](https://github.com/ycftbwc/flowingside/actions/workflows/ci.yml/badge.svg)](https://github.com/ycftbwc/flowingside/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/ycftbwc/flowingside)](https://github.com/ycftbwc/flowingside/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+## Contents
+
+- [Why flowingside](#why-flowingside)
+- [Install](#install)
+- [Quick Start](#quick-start)
+- [Optional Settings](#optional-settings)
+- [Command Reference](#command-reference)
+- [Troubleshooting](#troubleshooting)
+- [Contributing](#contributing)
+
 ## Why flowingside?
 
 - **Clean folders:** Single files (links, single-file torrents, streams) save directly into your folder without creating an extra wrapper directory. Multi-file torrents automatically group their files inside their own folder.
@@ -237,6 +251,33 @@ When `[remote]` is enabled, `flowingside` serves three compatible endpoints on t
 
 ---
 
+## Command Reference
+
+| Command | Description |
+| --- | --- |
+| `flowingside add <source> [--location <dir>] [--filename <name>] [--files <selection>] [--schedule <duration>] [--shutdown <duration>]` | Add a download and start the background daemon. |
+| `flowingside info <source>` | Inspect one or more sources and, for torrents or playlists, list their files. |
+| `flowingside tasks` | List active, scheduled, paused, and completed tasks. |
+| `flowingside status` | Show daemon status and aggregate download information. |
+| `flowingside pause <task-id\|all>` | Pause one task or every task. |
+| `flowingside resume <task-id\|all>` | Resume one task or every task. |
+| `flowingside edit <task-id> [--location <dir>] [--filename <name>] [--files <selection>] [--schedule <duration>] [--shutdown <duration>]` | Change task settings. |
+| `flowingside remove <task-id> [--delete-files]` | Remove a task, optionally deleting downloaded files. |
+| `flowingside start` | Start the daemon; it exits automatically when no work remains. |
+| `flowingside stop` | Pause tasks and stop the daemon. |
+| `flowingside -v`, `flowingside --version` | Print the installed version. |
+
+Durations accept `30m`, `2h`, `1d12h`, `1w`, or raw seconds. Use `finish` or `0` with `--shutdown` to shut down when all work completes.
+
+## Troubleshooting
+
+- **The daemon does not start:** Run `flowingside status` and check for an existing lock or stale daemon socket in the program's data directory.
+- **A download is slow or stalled:** Run `flowingside tasks` to inspect its state, then `flowingside pause <id>` followed by `flowingside resume <id>` to retry it.
+- **SFTP credentials are unavailable:** Use an SSH agent or a key accessible to the running user. Supply no credentials in an `sftp://` URL unless it is safe to expose them in shell history.
+- **HLS/DASH or yt-dlp downloads are missing:** Install `ffmpeg` and, for supported media-site URLs, `yt-dlp`.
+- **Remote API cannot be reached:** Ensure `[remote].enabled = true`, the configured bind address is reachable, and the host firewall permits the selected port.
+- **Packages fail to install:** Verify that your download is complete and that it matches the checksum in `SHA256SUMS.txt` for release archives.
+
 <details>
 <summary>Building from source (for developers)</summary>
 
@@ -252,3 +293,7 @@ python3 tests/test_e2e.py        # Run end-to-end tests
 ```
 
 </details>
+
+## Contributing
+
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
