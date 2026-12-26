@@ -4,11 +4,24 @@ All notable changes to `flowingside` are documented in this file.
 
 ## [Unreleased]
 
-### Added
-- Expanded project documentation with a command reference, troubleshooting guide, and contribution workflow.
+## [2.1.0] - 2026-12-26
 
-### Changed
-- Improved README navigation and release discoverability.
+### Performance
+- **StreamEngine**: runtime CPUID-dispatched 8-way pipelined AES-NI decryption (immune to host OpenSSL `afalg` issues, 4-thread parallel mode for `>=4 MiB`, in-place and `resize_and_overwrite` paths), raw POSIX `track_fd` + 16-entry segment buffer pool, and concurrent multi-track downloading (~12.6×–27.1× faster vs v2.0.0).
+- **Json**: contiguous `FlatJsonObject` (`sizeof(Json)` 56B → 40B), linear raw-pointer `JsonWriteBuf` with 1-pass fused SIMD/scalar `write_escaped_string`, raw-pointer `Parser` with 128-bit Bloom duplicate-key filter, zero-alloc `parse_key_sv`, and Clinger exact fast-float parsing (~2.41× faster parse, ~2.02× faster dump, 1 alloc/doc dump).
+- **DiskWriter**: raw 512 KiB slabs, bitmask `active_mask_` (`countr_zero`/`popcount`), L2-aware adaptive flush limit (128 KiB >4 streams / 512 KiB ≤4), zero-copy `pwrite` & `pwritev` scatter-gather writes, and optional `io_uring` fixed-file + 32×256 KiB fixed-buffer registration (~1.98× faster interleaved writes).
+- **CacheDB**: `SQLITE_OPEN_NOMUTEX`, `SQLITE_STATIC` binds (deleted rvalue overloads), `cache_size=-32768`, `mmap_size=134217728`, `wal_autocheckpoint=4000`, `journal_size_limit=67108864`, `col_str_into()` zero-temp row decoding, and single combined query for `get_cache_stats()` (~4.01× faster progress updates, ~2.87× faster Soulseek peer ops).
+- **RemoteApi & RemoteCompat**: Linux `epoll` (BSD `poll` fallback), slot-reusing `FlatHeaderMap`, empty default `content_type`, single-`send` 1536B stack fast path for small responses, 128-bit/32-bit Transmission & aria2 field bitmasks, lightweight `TorrentSummary` fast path (no peer/tracker/file stalls), and move-out `TaskRecord` strings (~3.64×–4.46× faster Transmission RPC polling; 3 allocs/req HTTP keep-alive).
+- **SoulseekEngine**: stack `FastByteBuf` wire packing, zlib `memLevel=4` (L1D-resident hash clearing) + stack compress/decompress buffers, lock-free `PeerF` steady-state data path, zero-copy `recv()` into 512 KiB `f_write_buf`, `SO_RCVBUF=4 MiB`, Linux `epoll`, and `max_parallel` 8–16.
+- **DirectEngine / SftpEngine / TorrentEngine / Daemon**: stopped non-probe `CURLOPT_ALTSVC` disk I/O, added `TCP_QUICKACK` + `TCP_KEEPIDLE`/`TCP_KEEPINTVL`, upfront shared SFTP DNS + `1,020,000`-byte pipelined reads + fast cipher preference, `TorrentEngine` swarm/cache tuning + atomic `WorkerHandle::done` reaper + event-driven shutdown.
+- **Build & Tooling**: added `--profile` (`-g -fno-omit-frame-pointer`), 2-stage `--pgo`, `-fomit-frame-pointer`/`-fno-plt` probing, `getrusage` + gated `FLOWINGSIDE_BENCH_ALLOC=1` counters, `direct_dl_64m`/`aes128_32m_ip`/`tr_rpc_500`/`tr_rpc_sum` benchmarks, and zero warnings across GCC 16 & Clang 23.
+
+### Fixed
+- Fixed `RemoteApi::handle_conn_io()` infinite loop when HTTP POST headers and body arrive in separate TCP packets (regression test added: `remote_api_split_packet`).
+- Fixed openSUSE Tumbleweed CI linking with `libboost_charconv-devel` for `libtorrent-rasterbar-devel` 2.1.3.
+
+### Documentation
+- Included PR #1 documentation improvements (`CHANGELOG.md`, `CONTRIBUTING.md`, `README.md` command reference, troubleshooting, and release discoverability).
 
 ## [2.0.0] - 2026-12-20
 

@@ -190,6 +190,8 @@ jobs:
             libcurl-devel libssh2-devel sqlite3-devel \
             liburing-devel pugixml-devel libopenssl-devel \
             zlib-devel libzstd-devel python3 ffmpeg
+          zypper --non-interactive install --no-recommends libboost_charconv-devel || \
+            zypper --non-interactive install --no-recommends 'libboost_charconv*-devel' || true
       - name: Build and run unit tests
         run: python3 build.py --release --test -j4
       - name: Run E2E test suite
