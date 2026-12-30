@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Comprehensive end-to-end test suite for flowingside."""
 import base64
+import concurrent.futures
 import hashlib
 import http.server
 import json
 import os
 import shutil
+import signal
 import socket
+import sqlite3
 import socketserver
 import struct
 import subprocess
@@ -1957,14 +1960,126 @@ listen_port = 0
         srv_sock.close()
 
 
+def make_hostile_handler(data: bytes, mode: str, st: dict):
+    """HTTP server that misbehaves the way real mirrors and CDNs do."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _reply(self, code: int, headers: dict[str, str], body: bytes):
+            self.send_response(code)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_HEAD(self):
+            self._reply(200, {"Accept-Ranges": "bytes", "Content-Length": str(len(data))}, b"")
+
+        def do_GET(self):
+            with st["lock"]:
+                st["gets"] += 1
+                st["cur"] += 1
+                n, cur = st["gets"], st["cur"]
+            try:
+                self._serve(n, cur)
+            finally:
+                with st["lock"]:
+                    st["cur"] -= 1
+
+        def _serve(self, n: int, cur: int):
+            lo, hi = 0, len(data) - 1
+            rng = self.headers.get("Range")
+            if rng:
+                a, b = rng.removeprefix("bytes=").split("-")
+                lo, hi = int(a), int(b) if b else hi
+            if mode == "limit_rst" and cur > 2:
+                self.close_connection = True
+                return
+            limit = {"limit_1": 1, "limit_2": 2}.get(mode)
+            if (limit and cur > limit) or (mode == "err_503" and n in (2, 5, 7)):
+                page = b"<html>slow down</html>" * 90
+                self._reply(429 if limit else 503, {"Content-Length": str(len(page))}, page)
+                return
+            if mode == "ignore_range" or (mode == "ignore_some" and n % 4 == 0):
+                self._reply(200, {"Content-Length": str(len(data))}, data)
+                return
+            body = data[lo : hi + 1]
+            hdrs = {"Content-Range": f"bytes {lo}-{hi}/{len(data)}"}
+            if mode == "short_close" and n % 3 == 0:
+                self._reply(206, hdrs | {"Connection": "close"}, body[: len(body) // 3])
+                self.close_connection = True
+                return
+            hdrs["Content-Length"] = str(len(body))
+            delay = 0.12 if mode == "sigkill" else 0.004 if mode.startswith("limit") else 0
+            if not delay:
+                self._reply(206, hdrs, body)
+                return
+            self._reply(206, hdrs, b"")
+            for i in range(0, len(body), 8192):
+                self.wfile.write(body[i : i + 8192])
+                self.wfile.flush()
+                time.sleep(delay)
+
+    return Handler
+
+
+def test_10_hostile_servers_and_crash_integrity(home: Path, work: Path):
+    """Whatever a server or a crash does, a completed download is byte-exact."""
+    data = os.urandom(8 * 1024 * 1024 + 777)
+    modes = ("clean", "err_503", "ignore_range", "ignore_some", "short_close",
+             "limit_1", "limit_2", "limit_rst", "sigkill")
+
+    def run(mode: str):
+        m_home, m_work = home / mode, work / mode
+        m_home.mkdir()
+        m_work.mkdir()
+        env = make_env(m_home)
+        st = {"lock": threading.Lock(), "gets": 0, "cur": 0}
+        srv = RangeHTTPServer(("127.0.0.1", 0), make_hostile_handler(data, mode, st))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        db = m_home / "cache" / "cache.db"
+
+        def query(sql: str):
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            try:
+                return con.execute(sql).fetchall()
+            finally:
+                con.close()
+
+        try:
+            run_cli(["add", f"http://127.0.0.1:{srv.server_address[1]}/f.bin", "--location", str(m_work)], env, m_work)
+            if mode == "sigkill":
+                wait_for(lambda: query("SELECT 1 FROM segment_progress WHERE pos_byte > start_byte"),
+                         desc="first checkpoint")
+                time.sleep(0.5)  # more data arrives after the checkpoint and is lost with the process
+                os.kill(int((m_home / "run" / "daemon.pid").read_text().split()[0]), signal.SIGKILL)
+                before = st["gets"]
+                time.sleep(0.2)
+                run_cli(["start"], env, m_work)
+                wait_for(lambda: st["gets"] > before, desc="automatic resume")
+            row = wait_for(lambda: next((r for r in query("SELECT status, error_msg FROM tasks")
+                                         if r[0] in ("completed", "failed")), None), timeout=60, desc=f"{mode} finish")
+            assert row[0] == "completed", f"{mode}: {row}"
+            got = (m_work / "f.bin").read_bytes()
+            assert got == data, f"{mode}: completed download is corrupt ({len(got)} bytes)"
+            run_cli(["stop"], env, m_work, check=False)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    with concurrent.futures.ThreadPoolExecutor(len(modes)) as ex:
+        for f in [ex.submit(run, m) for m in modes]:
+            f.result()
+    print(f"[PASS] E2E 10: byte-exact under {len(modes)} hostile-server / crash scenarios")
+
+
 def main():
     if not BIN.exists():
         print(f"Missing binary: {BIN}", file=sys.stderr)
         return 1
-    if TEST_ROOT.exists():
-        shutil.rmtree(TEST_ROOT)
-    TEST_ROOT.mkdir(parents=True, exist_ok=True)
-
     suites = [
         ("suite1", test_1_start_and_auto_exit),
         ("suite2", test_2_http_segmented_and_dir_rules),
@@ -1975,7 +2090,22 @@ def main():
         ("suite7", test_7_ytdlp_fallback_and_integration),
         ("suite8", test_8_transmission_and_aria2_rpc),
         ("suite9", test_9_soulseek_multisource_and_failover),
+        ("suite10", test_10_hostile_servers_and_crash_integrity),
     ]
+    # `test_e2e.py 1 4 9` runs only those suites; separate processes may run different suites in parallel
+    wanted = {f"suite{a.removeprefix('suite')}" for a in sys.argv[1:]}
+    unknown = wanted - {name for name, _ in suites}
+    if unknown:
+        print(f"Unknown suite(s): {', '.join(sorted(unknown))}", file=sys.stderr)
+        return 1
+    if wanted:
+        suites = [s for s in suites if s[0] in wanted]
+    elif TEST_ROOT.exists():
+        shutil.rmtree(TEST_ROOT)
+    for name, _ in suites:
+        for kind in ("home", "work"):
+            shutil.rmtree(TEST_ROOT / f"{name}_{kind}", ignore_errors=True)
+
     for name, fn in suites:
         home = TEST_ROOT / f"{name}_home"
         work = TEST_ROOT / f"{name}_work"
@@ -1983,7 +2113,11 @@ def main():
         work.mkdir(parents=True, exist_ok=True)
         fn(home, work)
 
-    shutil.rmtree(TEST_ROOT, ignore_errors=True)
+    for name, _ in suites:
+        for kind in ("home", "work"):
+            shutil.rmtree(TEST_ROOT / f"{name}_{kind}", ignore_errors=True)
+    if not wanted:
+        shutil.rmtree(TEST_ROOT, ignore_errors=True)
     print("\nALL E2E TESTS PASSED!")
     return 0
 

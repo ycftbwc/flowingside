@@ -4,6 +4,30 @@ All notable changes to `flowingside` are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-30
+
+### Fixed
+- **Segmented HTTP downloads could be reported as completed with corrupt contents.** All of these now either produce a byte-exact file or fail with an error (covered by the new E2E suite 10):
+  - bodies of `429`/`503` and other error responses were written into the file;
+  - servers that ignore `Range`, always or occasionally, had their whole response written at each segment's offset. The download now continues over one connection;
+  - connections closed early counted as finished segments;
+  - resume positions could cover data that was still in memory, leaving holes after a crash. Positions are now saved only after the data has been synced to disk, on a separate thread (`SegmentCheckpointer`; also used for SFTP).
+- Servers that limit parallel connections (`429`, `503`, or dropped connections) no longer fail the download: surplus connections are parked and retried sparingly, honouring `Retry-After`. A host's reduced connection count now recovers after clean downloads instead of only ever shrinking.
+- A resumed download restarts when the remote file has changed, instead of mixing two versions.
+- HLS/DASH: byte-range segments from servers that ignore `Range` are cut correctly, failed segments are retried with backoff, slow links no longer hit a fixed 30 s per-segment limit, and a full disk is reported.
+- SFTP: a remote file that ends early, or segments left behind by failed connections, are reported instead of counting as success. One refused parallel login no longer fails the task.
+- `DiskWriter` remembers a failed background write and reports it on the next call.
+- Progress no longer drops when idle connections take over work.
+- `build.py` rebuilds when compiler flags change instead of mixing objects from `--native`, `--release` and other modes.
+
+### Performance
+- HTTP, HLS/DASH and Soulseek downloads use far less CPU when the network is the limit: data is collected for up to 5 ms per wakeup instead of waking for every packet or two (1.27 s to 0.18 s CPU per 25 MB over HTTPS at 100 Mbit/s, same throughput).
+- `flowingside stop` takes about 16 ms instead of 1 s and no longer waits for a running tracker list update; `start` takes about 50 ms instead of 120 ms.
+- Resuming a mostly finished download splits the remainder across all connections.
+
+### Tests
+- `tests/test_e2e.py` accepts suite numbers (`test_e2e.py 1 4 9`), so suites can run in parallel.
+
 ## [2.1.0] - 2026-12-26
 
 ### Performance

@@ -810,10 +810,12 @@ void TorrentEngine::shutdown() {
     // Wait only as long as active resume writes actually need (instant exit when 0 torrents)
     if (requested > 0) {
         std::unique_lock<std::mutex> lk(impl_->mu);
-        impl_->resume_cv.wait_for(lk, std::chrono::milliseconds(500),
+        // Generous cap: with many torrents on a busy disk a short one would drop resume data
+        impl_->resume_cv.wait_for(lk, std::chrono::seconds(10),
                                   [&] { return impl_->pending_resumes <= 0; });
     }
     impl_->running.store(false);
+    impl_->session->post_session_stats();  // any alert ends the loop's wait immediately
     if (impl_->alert_thread.joinable()) impl_->alert_thread.join();
 
     std::vector<lt::alert*> tail;

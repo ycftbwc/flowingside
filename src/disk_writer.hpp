@@ -35,6 +35,9 @@ public:
     // Flush all coalesced buffers and drain io_uring completions
     bool flush(std::string& err);
 
+    // Flush, then fdatasync without holding the write lock, so writers keep going meanwhile
+    bool sync(std::string& err);
+
     // Flush, fdatasync/fsync, and close
     bool close(std::string& err);
 
@@ -94,7 +97,10 @@ private:
     std::vector<RawBuf> free_bufs_;
 
     std::mutex mu_;
+    std::string io_err_;  // first write failure; sticky, since the failed bytes are gone
 
+    bool write_at_locked(uint64_t offset, const void* data, size_t len, std::string& err);
+    bool flush_locked(std::string& err);
     RawBuf acquire_buf_locked(size_t min_size);
     void release_buf_locked(RawBuf&& buf);
     bool submit_raw_locked(uint64_t offset, const uint8_t* data, size_t len, std::string& err);

@@ -1,6 +1,7 @@
 #include "direct_engine.hpp"
 #include "common.hpp"
 #include "disk_writer.hpp"
+#include "segment_checkpointer.hpp"
 #include "version.hpp"
 
 #include <curl/curl.h>
@@ -13,6 +14,8 @@
 #include <climits>
 #include <cstring>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -516,6 +519,7 @@ bool DirectEngine::download(const TaskRecord& task,
                             std::atomic<bool>& cancel_flag,
                             const std::function<void(const DirectProgress&)>& on_progress,
                             std::string& err) {
+    const auto prev_meta = impl_->db.get_url_meta(task.source);
     // Reuse fresh cached probe (<60s) to skip redundant round-trip after `info` or Daemon classification
     Json pinfo = probe(task.source, false);
     int64_t st0 = pinfo.get("status_code").as_int(0);
@@ -548,6 +552,22 @@ bool DirectEngine::download(const TaskRecord& task,
 
     auto saved_segs = impl_->db.get_segments(task.id);
     bool is_resume = accept_ranges && total_size > 0 && !saved_segs.empty() && std::filesystem::exists(out_file);
+    if (is_resume) {
+        // Never splice two versions of a file together
+        uint64_t saved_total = 0;
+        for (const auto& s : saved_segs) saved_total = std::max(saved_total, s.end_byte + 1);
+        const std::string old_etag = prev_meta ? prev_meta->etag : std::string();
+        const std::string old_mod = prev_meta ? prev_meta->last_modified : std::string();
+        const std::string new_etag = pinfo.get("etag").as_string();
+        const std::string new_mod = pinfo.get("last_modified").as_string();
+        const bool etag_changed = !old_etag.empty() && !new_etag.empty() && old_etag != new_etag;
+        // Mirrors behind one name often disagree on the ETag alone, so an equal date still counts as unchanged
+        const bool same_date = !old_mod.empty() && old_mod == new_mod;
+        if (saved_total != total_size || (etag_changed && !same_date)) {
+            log_info("Remote file changed since the last run; restarting task #" + std::to_string(task.id));
+            is_resume = false;
+        }
+    }
 
     DiskWriter writer;
     if (!writer.open(out_file, total_size, !is_resume, err)) {
@@ -566,7 +586,16 @@ bool DirectEngine::download(const TaskRecord& task,
         bool active = false;
         bool stopped_by_boundary = false;
         bool write_failed = false;
+        bool resp_checked = false;   // status line validated for the current request
+        bool discard_body = false;   // error page or redirect body: never file content
+        bool range_ignored = false;  // server sent bytes that do not start at `pos`
+        bool ranged = false;
+        bool sequential = false;     // sole connection: may skip forward through a full body
+        uint64_t skip = 0;
+        int64_t retry_at_ms = 0;     // 0 = not waiting for a retry
+        uint64_t* round_bytes = nullptr;
         std::string write_err;
+        std::string content_range;
         CURL* easy = nullptr;
         DiskWriter* writer = nullptr;
         int64_t* loop_now_ms = nullptr;
@@ -574,7 +603,8 @@ bool DirectEngine::download(const TaskRecord& task,
 
     std::string host = extract_url_host(download_url);
     int port = default_port_for_scheme(scheme);
-    int max_conns = is_ftp ? 4 : 16;
+    const int max_conns_cap = is_ftp ? 4 : 16;
+    int max_conns = max_conns_cap;
     if (auto hc = impl_->db.get_host_capability(host, port)) {
         if (hc->optimal_connections > 0) {
             max_conns = std::min(max_conns, hc->optimal_connections);
@@ -627,8 +657,40 @@ bool DirectEngine::download(const TaskRecord& task,
 
     auto seg_write_cb = +[](char* ptr, size_t size, size_t nmemb, void* ud) -> size_t {
         auto* w = static_cast<SegWorker*>(ud);
-        size_t n = size * nmemb;
+        const size_t n_in = size * nmemb;
+        size_t n = n_in;
         if (n == 0) return 0;
+
+        if (!w->resp_checked) {
+            w->resp_checked = true;
+            long code = 0;
+            curl_easy_getinfo(w->easy, CURLINFO_RESPONSE_CODE, &code);
+            if (code >= 300) {
+                w->discard_body = true;
+            } else if (code == 206) {
+                const char* cr = w->content_range.c_str();
+                if (starts_with_icase(w->content_range, "bytes ")) {
+                    char* endp = nullptr;
+                    const uint64_t got = std::strtoull(cr + 6, &endp, 10);
+                    if (endp != cr + 6 && got != w->pos) w->range_ignored = true;
+                }
+            } else if (code == 200 && w->ranged && w->pos > 0) {
+                // Range not honoured: the body starts at byte 0
+                if (w->sequential) w->skip = w->pos;
+                else w->range_ignored = true;
+            }
+        }
+        if (w->range_ignored) return 0;
+        if (w->round_bytes) *w->round_bytes += n_in;
+        if (w->discard_body) return n_in;
+        if (w->skip > 0) {
+            const size_t s = static_cast<size_t>(std::min<uint64_t>(w->skip, n));
+            w->skip -= s;
+            ptr += s;
+            n -= s;
+            w->last_rx_ms = w->loop_now_ms ? *w->loop_now_ms : now_ms();
+            if (n == 0) return n_in;
+        }
 
         uint64_t max_allowed = (w->end == UINT64_MAX) ? n : (w->pos <= w->end ? (w->end - w->pos + 1) : 0);
         if (max_allowed == 0) {
@@ -649,10 +711,23 @@ bool DirectEngine::download(const TaskRecord& task,
             w->stopped_by_boundary = true;
             return 0;
         }
+        return n_in;
+    };
+
+    auto seg_header_cb = +[](char* buf, size_t size, size_t nitems, void* ud) -> size_t {
+        auto* w = static_cast<SegWorker*>(ud);
+        const size_t n = size * nitems;
+        std::string_view line(buf, n);
+        if (line.starts_with("HTTP/")) {
+            w->content_range.clear();  // new response, e.g. after a redirect
+        } else if (n > 14 && (line[0] | 0x20) == 'c' && starts_with_icase(line, "content-range:")) {
+            w->content_range = trim(line.substr(14));
+        }
         return n;
     };
 
     int64_t loop_now = now_ms();
+    uint64_t round_bytes = 0;
 
     auto attach_worker = [&](SegWorker* w) -> bool {
         if (w->done || (w->end != UINT64_MAX && w->pos > w->end)) {
@@ -667,7 +742,23 @@ bool DirectEngine::download(const TaskRecord& task,
         curl_easy_setopt(w->easy, CURLOPT_WRITEFUNCTION, seg_write_cb);
         curl_easy_setopt(w->easy, CURLOPT_WRITEDATA, w);
         curl_easy_setopt(w->easy, CURLOPT_PRIVATE, w);
-        if (accept_ranges && total_size > 0) {
+        w->ranged = accept_ranges && total_size > 0;
+        if (!w->ranged && w->pos > 0) {
+            // No ranges here: a retry starts over from the first byte
+            w->pos = w->start;
+        }
+        if (!is_ftp) {
+            curl_easy_setopt(w->easy, CURLOPT_HEADERFUNCTION, seg_header_cb);
+            curl_easy_setopt(w->easy, CURLOPT_HEADERDATA, w);
+        }
+        w->content_range.clear();
+        w->resp_checked = is_ftp;
+        w->discard_body = false;
+        w->range_ignored = false;
+        w->skip = 0;
+        w->retry_at_ms = 0;
+        w->round_bytes = &round_bytes;
+        if (w->ranged) {
             std::string range = std::to_string(w->pos) + "-" + std::to_string(w->end);
             curl_easy_setopt(w->easy, CURLOPT_RANGE, range.c_str());
         }
@@ -681,11 +772,44 @@ bool DirectEngine::download(const TaskRecord& task,
         return true;
     };
 
+    if (is_resume) {
+        // Finished segments leave idle connections behind: split what is left across them up front
+        int busy = 0;
+        for (const auto& w : workers) busy += w->done ? 0 : 1;
+        for (auto& idle : workers) {
+            if (busy >= max_conns) break;
+            if (!idle->done) continue;
+            SegWorker* big = nullptr;
+            for (auto& w : workers) {
+                if (!w->done && (!big || w->end - w->pos > big->end - big->pos)) big = w.get();
+            }
+            if (!big || big->end - big->pos + 1 < 1024 * 1024) break;
+            const uint64_t mid = big->pos + (big->end - big->pos) / 2;
+            idle->start = idle->pos = mid + 1;
+            idle->end = big->end;
+            idle->done = false;
+            big->end = mid;
+            ++busy;
+        }
+    }
     for (auto& w : workers) {
         if (!w->done) attach_worker(w.get());
     }
 
+    auto remaining_bytes = [&]() -> uint64_t {
+        uint64_t rem = 0;
+        for (const auto& w : workers) {
+            if (!w->done && w->end != UINT64_MAX && w->pos <= w->end) rem += w->end - w->pos + 1;
+        }
+        return rem;
+    };
+
     auto calc_downloaded = [&]() -> uint64_t {
+        if (total_size > 0) {
+            // Counted from what is missing: stealing re-targets workers, so their own spans do not add up
+            const uint64_t rem = remaining_bytes();
+            return total_size > rem ? total_size - rem : 0;
+        }
         uint64_t sum = 0;
         for (const auto& w : workers) {
             if (w->pos > w->start) sum += (w->pos - w->start);
@@ -693,19 +817,50 @@ bool DirectEngine::download(const TaskRecord& task,
         return sum;
     };
 
-    auto save_checkpoint = [&]() {
-        if (!accept_ranges || total_size == 0) return;
+    auto snapshot_segments = [&]() {
         std::vector<SegmentRecord> recs;
         recs.reserve(workers.size());
         for (const auto& w : workers) {
             recs.push_back({task.id, w->seg_idx, download_url, w->start, w->pos, w->end,
                             w->done ? "done" : "active", 0});
         }
-        impl_->db.replace_segments(task.id, recs);
+        return recs;
+    };
+    const bool can_checkpoint = accept_ranges && total_size > 0;
+    std::optional<SegmentCheckpointer> checkpointer;
+    if (can_checkpoint) checkpointer.emplace(impl_->db, writer, task.id);
+    // Only valid once the writer is closed: positions must never run ahead of the disk
+    auto save_final_checkpoint = [&]() {
+        if (can_checkpoint) impl_->db.replace_segments(task.id, snapshot_segments());
+    };
+
+    bool single_stream = workers.size() == 1;
+    bool range_broken = false;
+    auto collapse_to_single = [&]() {
+        // The server ignores Range: keep the contiguous prefix and read the rest over one connection
+        uint64_t first_gap = total_size;
+        for (auto& w : workers) {
+            if (!w->done && w->pos <= w->end) first_gap = std::min(first_gap, w->pos);
+            if (w->active) {
+                curl_multi_remove_handle(multi, w->easy);
+                w->active = false;
+            }
+            w->done = true;
+            w->retry_at_ms = 0;
+        }
+        SegWorker* w = workers.front().get();
+        w->start = 0;
+        w->pos = first_gap;
+        w->end = total_size - 1;
+        w->done = false;
+        w->sequential = true;
+        single_stream = true;
+        range_broken = true;
+        attach_worker(w);
     };
 
     auto try_steal_work = [&](SegWorker* idle_w) -> bool {
-        if (!accept_ranges || total_size == 0) return false;
+        if (!accept_ranges || total_size == 0 || single_stream) return false;
         // First look for any unstarted non-active pending worker
         for (auto& cand : workers) {
             if (!cand->done && !cand->active && cand->pos <= cand->end) {
@@ -728,6 +883,7 @@ bool DirectEngine::download(const TaskRecord& task,
                 if (rem < kMinStealBytes) continue;
                 int64_t elapsed_ms = std::max<int64_t>(1, cur_ms - cand->started_ms);
                 int64_t idle_ms = cur_ms - cand->last_rx_ms;
+                if (cand->bytes_rx == 0 && elapsed_ms < 500) continue;  // only just requested: speed unknown
                 double bps = (cand->bytes_rx * 1000.0) / static_cast<double>(elapsed_ms);
                 double eta_sec = (bps > 1.0) ? (static_cast<double>(rem) / bps) : 999.0;
                 if ((eta_sec > 0.5 || idle_ms > 1000) && rem > best_rem) {
@@ -756,7 +912,41 @@ bool DirectEngine::download(const TaskRecord& task,
     uint64_t last_ckpt_dl = last_dl;
     double max_speed = 0.0;
     bool failed = false;
-    int retries_left = 12;
+    constexpr int kMaxRetries = 12;
+    int retries_left = kMaxRetries;
+    bool rate_limited = false;
+    // Waits per worker instead of sleeping, so the other connections keep running
+    auto schedule_retry = [&](SegWorker* w, int64_t delay_ms) { w->retry_at_ms = now_ms() + delay_ms; };
+    auto backoff_ms = [&]() -> int64_t { return std::min<int64_t>(5000, 100LL << std::clamp(kMaxRetries - 1 - retries_left, 0, 6)); };
+
+    auto active_count = [&]() {
+        return std::count_if(workers.begin(), workers.end(), [](const auto& w) { return w->active; });
+    };
+    int64_t last_refusal_ms = 0;
+    int64_t ramp_interval_ms = 2000;
+    int ramp_batch = 1;    // probes per round; doubles while accepted, like TCP slow start
+    bool probing = false;  // a ramp-up probe is out and has not been refused so far
+    auto note_refusal = [&]() {
+        last_refusal_ms = loop_now;
+        if (probing) ramp_interval_ms = std::min<int64_t>(ramp_interval_ms * 2, 60000);
+        probing = false;
+        ramp_batch = 1;
+    };
+    auto is_refusal = [](const SegWorker* w, CURLcode result, long code) {
+        return code == 429 || code == 503 || (result != CURLE_OK && code == 0 && w->bytes_rx == 0);
+    };
+    auto note_rate_limit = [&]() {
+        // One burst of refusals counts once, or 16 parallel ones would drive the host down to 1
+        if (rate_limited || workers.size() <= 1) return;
+        rate_limited = true;
+        if (auto hc = impl_->db.get_host_capability(host, port)) {
+            HostCapabilityRecord upd = *hc;
+            upd.optimal_connections = std::clamp(static_cast<int>(active_count()), 1,
+                                                 std::max(1, upd.optimal_connections));
+            upd.updated_at = now_unix();
+            impl_->db.upsert_host_capability(upd);
+        }
+    };
 
     int still_running = 0;
     while (!pause_flag.load() && !cancel_flag.load() && !failed) {
@@ -786,35 +976,58 @@ bool DirectEngine::download(const TaskRecord& task,
                 failed = true;
                 break;
             }
+            if (w->range_ignored) {
+                log_info("Server ignored a Range request; continuing over one connection for task #" +
+                         std::to_string(task.id));
+                if (single_stream && retries_left-- <= 0) {
+                    err = "Server returned the wrong byte range";
+                    failed = true;
+                    break;
+                }
+                collapse_to_single();
+                break;  // every other handle was just detached; pending messages are gone with them
+            }
             if (result == CURLE_WRITE_ERROR && w->stopped_by_boundary) {
                 result = CURLE_OK;  // Cleanly reached stolen boundary
             }
-            if (result == CURLE_OK && (resp_code == 0 || resp_code == 200 || resp_code == 206 ||
-                                       (is_ftp && resp_code >= 200 && resp_code < 300))) {
+            const bool code_ok = resp_code == 0 || resp_code == 200 || resp_code == 206 ||
+                                 (is_ftp && resp_code >= 200 && resp_code < 300);
+            const bool complete = w->end == UINT64_MAX || w->pos > w->end;
+            if (w->bytes_rx > 0) retries_left = kMaxRetries;  // progress: only consecutive failures count
+            if (result == CURLE_OK && code_ok && complete) {
                 w->done = true;
                 try_steal_work(w);
-            } else if ((resp_code == 429 || resp_code == 503) && workers.size() > 1) {
-                // Back off concurrency on rate-limited host
-                if (auto hc = impl_->db.get_host_capability(host, port)) {
-                    HostCapabilityRecord upd = *hc;
-                    upd.optimal_connections = std::max(1, upd.optimal_connections / 2);
-                    upd.updated_at = now_unix();
-                    impl_->db.upsert_host_capability(upd);
-                }
-                if (retries_left-- > 0) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-                    attach_worker(w);
-                } else {
-                    err = "Rate limited HTTP " + std::to_string(resp_code);
-                    failed = true;
-                }
-            } else if (retries_left-- > 0 && w->pos <= w->end) {
-                attach_worker(w);
-            } else {
+            } else if (is_refusal(w, result, resp_code) && active_count() > 0) {
+                // Over the server's connection limit: park this range, the running ones carry on. It is
+                // taken over by the next connection that finishes, or probed again by the ramp-up below.
+                note_refusal();
+                note_rate_limit();
+            } else if (retries_left-- <= 0) {
                 err = (result != CURLE_OK) ? curl_easy_strerror(result)
+                      : code_ok            ? "Server closed the connection early"
                                            : ("HTTP/FTP error " + std::to_string(resp_code));
                 failed = true;
+            } else if (resp_code == 429 || resp_code == 503) {
+                note_refusal();
+                note_rate_limit();
+                curl_off_t retry_after = 0;
+                curl_easy_getinfo(eh, CURLINFO_RETRY_AFTER, &retry_after);
+                schedule_retry(w, retry_after > 0 ? std::min<int64_t>(retry_after * 1000, 60000)
+                                                  : std::max<int64_t>(300, backoff_ms()));
+            } else {
+                // Refusals such as 403/404/410 rarely heal: give up on them after a few tries
+                if (resp_code >= 400 && resp_code < 500 && resp_code != 408 && resp_code != 425) retries_left -= 3;
+                schedule_retry(w, w->bytes_rx > 0 ? 0 : backoff_ms());
             }
+        }
+
+        bool waiting = false;
+        SegWorker* parked = nullptr;
+        for (auto& w : workers) {
+            if (!parked && !w->active && !w->done && w->retry_at_ms == 0) parked = w.get();
+            if (failed || w->active || w->done || w->retry_at_ms == 0) continue;
+            if (w->retry_at_ms <= now_ms()) attach_worker(w.get());
+            else waiting = true;
         }
 
         auto now = std::chrono::steady_clock::now();
@@ -841,20 +1054,42 @@ bool DirectEngine::download(const TaskRecord& task,
         }
         if (std::chrono::duration<double>(now - last_ckpt).count() >= 2.0) {
             uint64_t cur_dl = calc_downloaded();
-            if (cur_dl != last_ckpt_dl) {
-                save_checkpoint();
+            if (cur_dl != last_ckpt_dl && checkpointer && checkpointer->submit(snapshot_segments())) {
                 last_ckpt_dl = cur_dl;
             }
             last_ckpt = now;
         }
 
-        if (still_running == 0) {
-            bool any_more = false;
-            for (const auto& w : workers) {
-                if (!w->done && w->active) any_more = true;
+        if (parked && !failed) {
+            if (active_count() == 0 && !waiting) {
+                attach_worker(parked);
+            } else if (loop_now - last_refusal_ms > ramp_interval_ms) {
+                // Probe for a free slot: quicker while probes are accepted (a burst limit that has passed),
+                // ever slower while they are refused (a hard limit that must not be hammered)
+                if (probing) {
+                    ramp_interval_ms = std::max<int64_t>(250, ramp_interval_ms / 2);
+                    ramp_batch = std::min(ramp_batch * 2, 16);
+                }
+                probing = true;
+                last_refusal_ms = loop_now;
+                int left = ramp_batch;
+                for (auto& w : workers) {
+                    if (left == 0) break;
+                    if (!w->active && !w->done && w->retry_at_ms == 0 && attach_worker(w.get())) --left;
+                }
             }
-            if (!any_more) break;
         }
+        const bool any_active = active_count() > 0;
+        if (!any_active && !waiting) break;
+
+        // A link slower than the CPU delivers a packet or two per wakeup. Letting them pile up for a
+        // moment costs no throughput (the socket buffers hold far more) and saves most of the syscalls.
+        // Large rounds mean the link is fast or a window is full: go straight back to reading then.
+        constexpr uint64_t kSmallRound = 64 * 1024;
+        if (round_bytes > 0 && round_bytes < kSmallRound) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        round_bytes = 0;
         curl_multi_poll(multi, nullptr, 0, 50, nullptr);
     }
 
@@ -867,6 +1102,7 @@ bool DirectEngine::download(const TaskRecord& task,
     }
     curl_multi_cleanup(multi);
 
+    if (checkpointer) checkpointer->stop();
     std::string close_err;
     bool close_ok = writer.close(close_err);
     if (!close_ok && !failed) {
@@ -874,12 +1110,14 @@ bool DirectEngine::download(const TaskRecord& task,
         failed = true;
     }
 
-    if (failed) {
-        save_checkpoint();
-        return false;
+    const bool interrupted = pause_flag.load() || cancel_flag.load();
+    if (!failed && !interrupted && total_size > 0 && remaining_bytes() > 0) {
+        err = "Download incomplete: " + std::to_string(remaining_bytes()) + " bytes missing";
+        failed = true;
     }
-    if (pause_flag.load() || cancel_flag.load()) {
-        save_checkpoint();
+    if (failed || interrupted) {
+        // After a disk error the saved positions may cover lost bytes: keep the last synced checkpoint
+        if (close_ok) save_final_checkpoint();
         return false;
     }
 
@@ -889,6 +1127,10 @@ bool DirectEngine::download(const TaskRecord& task,
     double avg_spd = final_bytes / elapsed;
     if (auto hc = impl_->db.get_host_capability(host, port)) {
         HostCapabilityRecord upd = *hc;
+        if (!rate_limited && !range_broken && accept_ranges && upd.optimal_connections < max_conns_cap) {
+            // Earn connections back after a clean run; a single 503 must not slow a host down forever
+            upd.optimal_connections = std::min(max_conns_cap, upd.optimal_connections * 2);
+        }
         upd.max_observed_bps = std::max(upd.max_observed_bps, std::max(max_speed, avg_spd));
         upd.updated_at = now_unix();
         impl_->db.upsert_host_capability(upd);

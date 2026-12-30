@@ -5,6 +5,7 @@
 #include "json.hpp"
 #include "remote_api.hpp"
 #include "remote_compat.hpp"
+#include "segment_checkpointer.hpp"
 #include "soulseek_engine.hpp"
 #include "stream_engine.hpp"
 #include "ytdlp_engine.hpp"
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 using namespace fs_app;
@@ -975,6 +977,54 @@ static void test_remote_api_split_packet() {
     std::cout << "[PASS] remote_api_split_packet\n";
 }
 
+// A failed background flush must surface: the buffered bytes are gone, so close() may not report success
+static void test_disk_writer_sticky_error() {
+#if defined(__linux__)
+    DiskWriter dw;
+    std::string err;
+    assert(dw.open("/dev/full", 0, false, err));
+    std::string chunk(4096, 'x');
+    assert(dw.write_at(0, chunk.data(), chunk.size(), err));  // only buffered so far
+    assert(!dw.flush(err));
+    assert(!err.empty());
+    err.clear();
+    assert(!dw.write_at(4096, chunk.data(), chunk.size(), err));
+    err.clear();
+    assert(!dw.close(err));
+    assert(!err.empty());
+#endif
+    std::cout << "[PASS] disk_writer_sticky_error\n";
+}
+
+// Saved resume positions may only cover bytes that already reached the file
+static void test_segment_checkpointer(const std::filesystem::path& tmp_dir) {
+    auto out_p = tmp_dir / "ckpt.bin";
+    CacheDB db(tmp_dir / "ckpt.db");
+    DiskWriter dw;
+    std::string err;
+    assert(dw.open(out_p, 8192, true, err));
+    std::string chunk(3000, 'C');
+    assert(dw.write_at(0, chunk.data(), chunk.size(), err));  // sits in the coalescing buffer
+    {
+        SegmentCheckpointer cp(db, dw, 7);
+        assert(cp.submit({{7, 0, "u", 0, 3000, 8191, "active", 0}}));
+        std::vector<SegmentRecord> got;
+        for (int i = 0; i < 2000 && got.empty(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            got = db.get_segments(7);
+        }
+        assert(got.size() == 1 && got[0].pos_byte == 3000);
+        std::ifstream in(out_p, std::ios::binary);
+        std::string disk(3000, '\0');
+        in.read(disk.data(), 3000);
+        assert(disk == chunk);
+        cp.stop();
+        assert(!cp.submit({}));
+    }
+    assert(dw.close(err));
+    std::cout << "[PASS] segment_checkpointer\n";
+}
+
 int main() {
     auto tmp_dir = std::filesystem::current_path() / "build" / "unit_tmp";
     std::error_code ec;
@@ -988,6 +1038,8 @@ int main() {
     test_cache_db_and_eta_sort(tmp_dir);
     test_hls_and_dash_parsers();
     test_disk_writer(tmp_dir);
+    test_disk_writer_sticky_error();
+    test_segment_checkpointer(tmp_dir);
     test_ytdlp_helpers(tmp_dir);
     test_remote_compat_helpers();
     test_soulseek_helpers(tmp_dir);

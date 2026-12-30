@@ -2139,6 +2139,7 @@ private:
         int64_t last_ping_ms = now_ms();
         last_db_flush_ms_ = last_ping_ms;
         std::vector<int> to_close;
+        uint64_t round_f_bytes = 0;
         char recv_buf[65536];
 
 #if defined(__linux__)
@@ -2239,6 +2240,7 @@ private:
                         }
                         ssize_t nr = ::recv(fd, c.f_write_buf.get() + c.f_write_len, space, 0);
                         if (nr > 0) {
+                            round_f_bytes += static_cast<uint64_t>(nr);
                             c.last_active_ms = tick_ms;
                             if (!handle_peer_f_data(c, nullptr, static_cast<size_t>(nr), tick_ms)) {
                                 closed = true;
@@ -2392,6 +2394,12 @@ private:
             std::sort(to_close.begin(), to_close.end());
             to_close.erase(std::unique(to_close.begin(), to_close.end()), to_close.end());
             for (int fd : to_close) close_conn(fd);
+
+            // Let file data pile up briefly on slow links instead of waking per packet (see DirectEngine)
+            if (round_f_bytes > 0 && round_f_bytes < 64 * 1024) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            round_f_bytes = 0;
         }
 
         flush_pending_peer_db();

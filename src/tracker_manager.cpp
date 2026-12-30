@@ -119,9 +119,10 @@ int TrackerManager::sync_lists(bool force) {
     do {
         curl_multi_perform(multi, &still_running);
         if (still_running) {
-            curl_multi_poll(multi, nullptr, 0, 200, nullptr);
+            curl_multi_poll(multi, nullptr, 0, 50, nullptr);
         }
-    } while (still_running > 0);
+    } while (still_running > 0 && !cancelled_.load());
+    const bool aborted = still_running > 0;
 
     std::unordered_set<std::string> seen;
     std::vector<TrackerRecord> batch;
@@ -132,6 +133,7 @@ int TrackerManager::sync_lists(bool force) {
         curl_multi_remove_handle(multi, it.easy);
         curl_easy_cleanup(it.easy);
         if (it.req_headers) curl_slist_free_all(it.req_headers);
+        if (aborted) continue;  // bodies may be cut off; the next start fetches them again
 
         if (it.status == 304) {
             db_.set_tracker_list_meta(it.url, it.etag, it.last_modified, 0);
@@ -161,6 +163,8 @@ int TrackerManager::sync_lists(bool force) {
         }
     }
     curl_multi_cleanup(multi);
+
+    if (aborted) return 0;
 
     if (!batch.empty()) {
         db_.upsert_trackers_batch(batch);

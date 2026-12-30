@@ -57,6 +57,10 @@ bool DiskWriter::pwrite_all_locked(uint64_t offset, const uint8_t* data, size_t 
             err = std::string("pwrite failed: ") + std::strerror(errno);
             return false;
         }
+        if (w == 0) {
+            err = "pwrite wrote nothing";
+            return false;
+        }
         done += static_cast<size_t>(w);
     }
     return true;
@@ -364,6 +368,16 @@ bool DiskWriter::write_at(uint64_t offset, const void* data, size_t len, std::st
         err = "DiskWriter not open";
         return false;
     }
+    if (!io_err_.empty()) {
+        err = io_err_;
+        return false;
+    }
+    if (write_at_locked(offset, data, len, err)) return true;
+    io_err_ = err.empty() ? "disk write failed" : err;
+    return false;
+}
+
+bool DiskWriter::write_at_locked(uint64_t offset, const void* data, size_t len, std::string& err) {
 
     const auto* bytes = static_cast<const uint8_t*>(data);
     const uint64_t end = offset + len;
@@ -443,18 +457,58 @@ bool DiskWriter::write_at(uint64_t offset, const void* data, size_t len, std::st
     return true;
 }
 
+bool DiskWriter::flush_locked(std::string& err) {
+    if (!io_err_.empty()) {
+        err = io_err_;
+        return false;
+    }
+    if (flush_all_coalesce_locked(err) && drain_cqes_locked(true, err)) return true;
+    io_err_ = err.empty() ? "disk write failed" : err;
+    return false;
+}
+
 bool DiskWriter::flush(std::string& err) {
     std::lock_guard<std::mutex> lk(mu_);
     if (fd_ < 0) return true;
-    if (!flush_all_coalesce_locked(err)) return false;
-    return drain_cqes_locked(true, err);
+    return flush_locked(err);
+}
+
+namespace {
+bool sync_fd(int fd) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__)
+    return ::fdatasync(fd) == 0;
+#else
+    return ::fsync(fd) == 0;
+#endif
+}
+}  // namespace
+
+bool DiskWriter::sync(std::string& err) {
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (fd_ < 0) return true;
+        if (!flush_locked(err)) return false;
+        fd = ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);  // stays valid even if close() runs meanwhile
+    }
+    if (fd < 0) {
+        err = std::string("dup failed: ") + std::strerror(errno);
+        return false;
+    }
+    bool ok = sync_fd(fd);
+    if (!ok) err = std::string("fdatasync failed: ") + std::strerror(errno);
+    ::close(fd);
+    if (!ok) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (io_err_.empty()) io_err_ = err;
+    }
+    return ok;
 }
 
 bool DiskWriter::close(std::string& err) {
     std::lock_guard<std::mutex> lk(mu_);
     if (fd_ < 0) return true;
-    bool ok = flush_all_coalesce_locked(err);
-    if (ok) ok = drain_cqes_locked(true, err);
+    bool ok = flush_locked(err);
 #ifdef FLOWINGSIDE_HAVE_URING
     if (ring_) {
         if (uring_fixed_bufs_) {
@@ -474,16 +528,14 @@ bool DiskWriter::close(std::string& err) {
     unsubmitted_ = 0;
 #endif
     uring_ok_ = false;
-    if (ok) {
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__)
-        ::fdatasync(fd_);
-#else
-        ::fsync(fd_);
-#endif
+    if (ok && !sync_fd(fd_)) {
+        err = std::string("fdatasync failed: ") + std::strerror(errno);
+        ok = false;
     }
     ::close(fd_);
     fd_ = -1;
     active_mask_ = 0;
+    io_err_.clear();
     free_bufs_.clear();
     return ok;
 }

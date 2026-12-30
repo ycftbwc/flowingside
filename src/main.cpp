@@ -134,9 +134,9 @@ bool spawn_detached_daemon(const char* argv0) {
     ::waitpid(pid, &st, 0);
 
     // Wait up to 5s for daemon socket to come up
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 0; i < 1000; ++i) {
         if (IpcClient::is_daemon_reachable(sock)) return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     return IpcClient::is_daemon_reachable(sock);
 }
@@ -349,9 +349,9 @@ int main(int argc, char** argv) {
         }
         auto pid_path = runtime_dir() / "daemon.pid";
         std::error_code ec;
-        for (int i = 0; i < 200; ++i) {
+        for (int i = 0; i < 2400; ++i) {
             if (!IpcClient::is_daemon_reachable(sock) && !std::filesystem::exists(pid_path, ec)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         std::cout << (json_out ? resp.dump(2) : "Paused all tasks and stopped flowingside.\n");
         return 0;

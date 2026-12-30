@@ -227,6 +227,19 @@ def needs_rebuild(src: Path, obj: Path, dep: Path) -> bool:
     return False
 
 
+def flags_changed(stamp_text: str) -> bool:
+    """Objects built with other flags must not be reused, or --native/--release silently mix."""
+    stamp = OBJ_DIR / "flags.stamp"
+    if stamp.exists() and stamp.read_text() == stamp_text:
+        return False
+    # Drop the stamp first so an interrupted rebuild cannot leave mixed objects behind a valid stamp
+    stamp.unlink(missing_ok=True)
+    for f in list(OBJ_DIR.glob("*.o")) + list(OBJ_DIR.glob("*.d")):
+        f.unlink()
+    stamp.write_text(stamp_text)
+    return True
+
+
 def compile_unit(cxx: str, src: Path, obj: Path, dep: Path, opt_flags: list[str], extra_flags: list[str]) -> float:
     t0 = time.monotonic()
     cmd = (
@@ -249,6 +262,8 @@ def build_all(cxx: str, common_cflags: list[str], lt_cflags: list[str], ldflags_
               run_test: bool, run_bench: bool, force_rebuild: bool = False) -> Path:
     OBJ_DIR.mkdir(parents=True, exist_ok=True)
     ldflags = dedup_preserve(ldflags_base + link_extra)
+    if flags_changed("\n".join([cxx, *opt_flags, "--", *common_cflags, "--", *lt_cflags, "--", *ldflags])):
+        force_rebuild = True
 
     srcs = sorted(SRC_DIR.glob("*.cpp"))
     if not srcs:

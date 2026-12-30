@@ -919,11 +919,14 @@ bool StreamEngine::download_track_segments(int64_t task_id,
         std::string ready_data;
         std::string range_str;
         CURL* easy = nullptr;
-        int retries = 4;
+        int retries = 6;
+        int64_t retry_at_ms = 0;
         bool done = false;
         bool written = false;
         bool spilled = false;
+        uint64_t* round_bytes = nullptr;
     };
+    uint64_t round_bytes = 0;
 
     std::filesystem::path cursor_path = seg_dir / (track.id + ".cursor");
     size_t write_cursor = 0;
@@ -1059,6 +1062,7 @@ bool StreamEngine::download_track_segments(int64_t task_id,
         auto* j = static_cast<SegJob*>(ud);
         size_t n = size * nmemb;
         j->buf.append(ptr, n);
+        *j->round_bytes += n;
         return n;
     };
 
@@ -1082,8 +1086,10 @@ bool StreamEngine::download_track_segments(int64_t task_id,
         }
         j.buf.clear();
         j.easy = e;
+        j.round_bytes = &round_bytes;
         direct_.configure_easy(e, j.seg->uri, true);
-        curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, 30000L);
+        // No total timeout: 16 parallel segments on a slow link legitimately take long. Stalls are caught
+        // by the low-speed limit in configure_easy().
         curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, write_cb);
         curl_easy_setopt(e, CURLOPT_WRITEDATA, &j);
         curl_easy_setopt(e, CURLOPT_PRIVATE, &j);
@@ -1111,7 +1117,8 @@ bool StreamEngine::download_track_segments(int64_t task_id,
     bool failed = false;
     int still_running = 0;
 
-    while ((active_cnt > 0 || next_idx < jobs.size()) && !pause_flag.load() && !cancel_flag.load() && !failed) {
+    std::vector<SegJob*> waiting;
+    while ((active_cnt > 0 || !waiting.empty() || next_idx < jobs.size()) && !pause_flag.load() && !cancel_flag.load() && !failed) {
         curl_multi_perform(multi, &still_running);
         int msgs = 0;
         while (CURLMsg* msg = curl_multi_info_read(multi, &msgs)) {
@@ -1127,6 +1134,18 @@ bool StreamEngine::download_track_segments(int64_t task_id,
             --active_cnt;
             if (!j) continue;
             j->easy = nullptr;
+
+            if (rc == CURLE_OK && code == 200 && !j->range_str.empty()) {
+                // Range not honoured: cut our slice out of the full body
+                const size_t off = static_cast<size_t>(j->seg->byte_offset);
+                const size_t len = static_cast<size_t>(j->seg->byte_length);
+                if (j->buf.size() >= off + len) {
+                    j->buf.erase(0, off);
+                    j->buf.resize(len);
+                } else {
+                    j->buf.clear();
+                }
+            }
 
             if (rc == CURLE_OK && code >= 200 && code < 300 && !j->buf.empty()) {
                 if (j->seg->key_method == "aes-128") {
@@ -1165,6 +1184,12 @@ bool StreamEngine::download_track_segments(int64_t task_id,
                     }
                     out.write(final_data.data(), static_cast<std::streamsize>(sz));
                     out.close();
+                    if (!out) {
+                        std::filesystem::remove(j->part_path, ec);
+                        err = "Failed writing segment file " + j->part_path.string();
+                        failed = true;
+                        break;
+                    }
                     recycle_buf(std::move(final_data));
                     j->spilled = true;
                 }
@@ -1175,15 +1200,30 @@ bool StreamEngine::download_track_segments(int64_t task_id,
                     break;
                 }
             } else if (j->retries-- > 0) {
-                if (attach_seg(*j)) ++active_cnt;
+                j->retry_at_ms = now_ms() + (250LL << (5 - j->retries));
+                waiting.push_back(j);
             } else {
                 err = "Segment download failed: " + j->seg->uri;
                 failed = true;
                 break;
             }
         }
+        for (size_t i = 0; i < waiting.size() && !failed;) {
+            if (waiting[i]->retry_at_ms > now_ms()) {
+                ++i;
+                continue;
+            }
+            SegJob* j = waiting[i];
+            waiting.erase(waiting.begin() + static_cast<std::ptrdiff_t>(i));
+            if (attach_seg(*j)) ++active_cnt;
+        }
         launch_next();
-        if (active_cnt > 0 && !failed) {
+        if ((active_cnt > 0 || !waiting.empty()) && !failed) {
+            // Same wakeup batching as DirectEngine: let packets pile up briefly on slow links
+            if (round_bytes > 0 && round_bytes < 64 * 1024) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            round_bytes = 0;
             curl_multi_poll(multi, nullptr, 0, 50, nullptr);
         }
     }
@@ -1222,7 +1262,8 @@ bool StreamEngine::download_track_segments(int64_t task_id,
         return false;
     }
 
-    if (!drain_contiguous()) {
+    if (!drain_contiguous() || write_cursor < jobs.size()) {
+        if (err.empty()) err = "Stream download incomplete";
         ::close(track_guard.fd);
         track_guard.fd = -1;
         return false;

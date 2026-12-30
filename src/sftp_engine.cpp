@@ -1,6 +1,7 @@
 #include "sftp_engine.hpp"
 #include "common.hpp"
 #include "disk_writer.hpp"
+#include "segment_checkpointer.hpp"
 
 #include <arpa/inet.h>
 #include <libssh2.h>
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -353,10 +355,15 @@ bool SftpEngine::download(const TaskRecord& task,
     std::filesystem::path out_file = output_dir / fname;
 
     auto existing = db_.get_segments(task.id);
-    bool is_resume = !existing.empty() && std::filesystem::exists(out_file);
+    bool is_resume = !existing.empty() && total_size > 0 && std::filesystem::exists(out_file);
+    if (is_resume) {
+        uint64_t saved_total = 0;
+        for (const auto& s : existing) saved_total = std::max(saved_total, s.end_byte + 1);
+        if (saved_total != total_size) is_resume = false;  // remote file changed: never splice versions
+    }
 
     DiskWriter writer;
-    if (!writer.open(out_file, total_size, !is_resume && total_size > 0, err)) {
+    if (!writer.open(out_file, total_size, !is_resume, err)) {
         return false;
     }
 
@@ -419,21 +426,17 @@ bool SftpEngine::download(const TaskRecord& task,
 
         SftpConn conn;
         std::string werr;
+        // Servers commonly drop some of several parallel logins (sshd MaxStartups): the others take over
+        // the work, and the coverage check at the end catches the case where nobody could
         if (!open_sftp_conn(su, conn, werr, resolved_ep.valid ? &resolved_ep : nullptr)) {
-            if (worker_idx == 0) {
-                std::lock_guard<std::mutex> lk(err_mu);
-                fail_msg = werr;
-                failed.store(true);
-            }
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (fail_msg.empty()) fail_msg = werr;
             return;
         }
         LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(conn.sftp, su.remote_path.c_str(), LIBSSH2_FXF_READ, 0);
         if (!fh) {
-            if (worker_idx == 0) {
-                std::lock_guard<std::mutex> lk(err_mu);
-                fail_msg = "libssh2_sftp_open failed";
-                failed.store(true);
-            }
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (fail_msg.empty()) fail_msg = "libssh2_sftp_open failed";
             return;
         }
 
@@ -485,6 +488,12 @@ bool SftpEngine::download(const TaskRecord& task,
                 if (limit == 0) break;
                 ssize_t n = libssh2_sftp_read(fh, buf.data(), static_cast<size_t>(limit));
                 if (n == 0) {
+                    if (cur_end != UINT64_MAX) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        fail_msg = "Remote file ended early";
+                        failed.store(true);
+                        break;
+                    }
                     seg->done.store(true, std::memory_order_release);
                     break;
                 }
@@ -512,6 +521,21 @@ bool SftpEngine::download(const TaskRecord& task,
         }
         libssh2_sftp_close(fh);
     };
+
+    auto snapshot_segments = [&]() {
+        std::vector<SegmentRecord> recs;
+        std::lock_guard<std::mutex> lk(seg_mu);
+        recs.reserve(segs.size());
+        for (const auto& s : segs) {
+            recs.push_back({task.id, s.idx, task.source, s.start,
+                            s.pos.load(std::memory_order_acquire),
+                            s.end.load(std::memory_order_relaxed),
+                            s.done.load(std::memory_order_relaxed) ? "done" : "active", 0});
+        }
+        return recs;
+    };
+    std::optional<SegmentCheckpointer> checkpointer;
+    if (total_size > 0) checkpointer.emplace(db_, writer, task.id);
 
     for (int i = 0; i < num_workers; ++i) {
         threads.emplace_back(worker_fn, i);
@@ -552,19 +576,7 @@ bool SftpEngine::download(const TaskRecord& task,
             }
         }
         if (std::chrono::duration<double>(now - last_ckpt).count() >= 2.0) {
-            if (dl != last_ckpt_bytes) {
-                std::vector<SegmentRecord> recs;
-                {
-                    std::lock_guard<std::mutex> lk(seg_mu);
-                    recs.reserve(segs.size());
-                    for (const auto& s : segs) {
-                        recs.push_back({task.id, s.idx, task.source, s.start,
-                                        s.pos.load(std::memory_order_relaxed),
-                                        s.end.load(std::memory_order_relaxed),
-                                        s.done.load(std::memory_order_relaxed) ? "done" : "active", 0});
-                    }
-                }
-                db_.replace_segments(task.id, recs);
+            if (dl != last_ckpt_bytes && checkpointer && checkpointer->submit(snapshot_segments())) {
                 last_ckpt_bytes = dl;
             }
             last_ckpt = now;
@@ -582,28 +594,23 @@ bool SftpEngine::download(const TaskRecord& task,
         if (t.joinable()) t.join();
     }
 
+    if (checkpointer) checkpointer->stop();
     std::string flush_err;
-    writer.close(flush_err);
-    if (failed.load()) {
-        err = fail_msg;
-        return false;
+    const bool close_ok = writer.close(flush_err);
+    const bool interrupted = pause_flag.load() || cancel_flag.load();
+    uint64_t missing = 0;
+    for (const auto& s : segs) {
+        const uint64_t sp = s.pos.load();
+        const uint64_t se = s.end.load();
+        if (!s.done.load() && sp <= se) missing += (se == UINT64_MAX) ? 1 : se - sp + 1;
     }
-    if (!flush_err.empty()) {
+    if (!close_ok) {
         err = flush_err;
-        return false;
+        return false;  // saved positions may cover lost bytes: the last synced checkpoint stays valid
     }
-
-    if (pause_flag.load() || cancel_flag.load()) {
-        std::vector<SegmentRecord> recs;
-        std::lock_guard<std::mutex> lk(seg_mu);
-        recs.reserve(segs.size());
-        for (const auto& s : segs) {
-            recs.push_back({task.id, s.idx, task.source, s.start,
-                            s.pos.load(std::memory_order_relaxed),
-                            s.end.load(std::memory_order_relaxed),
-                            s.done.load(std::memory_order_relaxed) ? "done" : "active", 0});
-        }
-        db_.replace_segments(task.id, recs);
+    if (failed.load() || interrupted || missing > 0) {
+        if (total_size > 0) db_.replace_segments(task.id, snapshot_segments());
+        if (!interrupted || failed.load()) err = fail_msg.empty() ? "SFTP download incomplete" : fail_msg;
         return false;
     }
 

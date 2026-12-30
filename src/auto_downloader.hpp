@@ -7,6 +7,8 @@
 #include <atomic>
 #include <functional>
 #include <string>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 namespace fs_app {
@@ -31,6 +33,8 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> initial_done_{false};
     std::thread worker_;
+    std::mutex stop_mu_;
+    std::condition_variable stop_cv_;
 
     void run_loop();
     void scan_watch_dirs();

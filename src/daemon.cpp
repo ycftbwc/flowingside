@@ -9,6 +9,8 @@
 
 #include <chrono>
 #include <filesystem>
+#include <cerrno>
+#include <poll.h>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -17,8 +19,21 @@ namespace fs_app {
 
 namespace {
 std::atomic<bool>* g_sig_stop = nullptr;
+int g_wake_pipe[2] = {-1, -1};
+
+// Async-signal-safe: ends the main loop's wait right away instead of at its next tick
+void wake_main_loop() {
+    if (g_wake_pipe[1] < 0) return;
+    const int saved = errno;
+    const char b = 1;
+    ssize_t ignored = ::write(g_wake_pipe[1], &b, 1);
+    (void)ignored;
+    errno = saved;
+}
+
 void signal_handler(int) {
     if (g_sig_stop) g_sig_stop->store(true);
+    wake_main_loop();
 }
 
 Json task_to_json(const TaskRecord& t, int64_t now_ts) {
@@ -91,6 +106,12 @@ int Daemon::run() {
     }
 
     g_sig_stop = &stop_requested_;
+    if (g_wake_pipe[0] < 0 && ::pipe(g_wake_pipe) == 0) {
+        for (int fd : g_wake_pipe) {
+            ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+            ::fcntl(fd, F_SETFL, O_NONBLOCK);
+        }
+    }
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
     std::signal(SIGPIPE, SIG_IGN);
@@ -192,13 +213,18 @@ int Daemon::run() {
                 break;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(pending ? 200 : 400));
+        pollfd wfd {g_wake_pipe[0], POLLIN, 0};
+        if (::poll(&wfd, 1, pending ? 200 : 400) > 0) {
+            char drain[64];
+            while (::read(g_wake_pipe[0], drain, sizeof(drain)) > 0) {}
+        }
     }
 
     log_info("Daemon shutting down...");
     if (ipc_) ipc_->stop();
     if (remote_) remote_->stop();
     if (auto_dl_) auto_dl_->stop();
+    trackers_->cancel_sync();
 
     // Stop active worker threads cleanly
     std::vector<std::shared_ptr<WorkerHandle>> to_join;
@@ -700,6 +726,7 @@ void Daemon::pause_all_and_stop() {
         }
     }
     stop_requested_.store(true);
+    wake_main_loop();
 }
 
 Json probe_source_unified(const std::string& source,

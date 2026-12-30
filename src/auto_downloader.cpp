@@ -31,7 +31,11 @@ void AutoDownloader::start() {
 }
 
 void AutoDownloader::stop() {
-    if (!running_.exchange(false)) return;
+    {
+        std::lock_guard<std::mutex> lk(stop_mu_);
+        if (!running_.exchange(false)) return;
+    }
+    stop_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
 }
 
@@ -171,7 +175,8 @@ void AutoDownloader::run_loop() {
             poll_rss_feeds();
             last_poll = now;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::unique_lock<std::mutex> lk(stop_mu_);
+        stop_cv_.wait_for(lk, std::chrono::milliseconds(500), [this] { return !running_.load(); });
     }
 
     if (inotify_fd >= 0) ::close(inotify_fd);
