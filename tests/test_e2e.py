@@ -2028,8 +2028,9 @@ def make_hostile_handler(data: bytes, mode: str, st: dict):
 def test_10_hostile_servers_and_crash_integrity(home: Path, work: Path):
     """Whatever a server or a crash does, a completed download is byte-exact."""
     data = os.urandom(8 * 1024 * 1024 + 777)
-    modes = ("clean", "err_503", "ignore_range", "ignore_some", "short_close",
-             "limit_1", "limit_2", "limit_rst", "sigkill")
+    # Slowest first, so the short ones fill the gaps
+    modes = ("sigkill", "limit_1", "limit_2", "limit_rst", "clean", "err_503",
+             "ignore_range", "ignore_some", "short_close")
 
     def run(mode: str):
         m_home, m_work = home / mode, work / mode
@@ -2063,7 +2064,8 @@ def test_10_hostile_servers_and_crash_integrity(home: Path, work: Path):
             srv.shutdown()
             srv.server_close()
 
-    with concurrent.futures.ThreadPoolExecutor(len(modes)) as ex:
+    # All servers live in this process with up to 16 connections each; OpenBSD allows few open files by default
+    with concurrent.futures.ThreadPoolExecutor(3) as ex:
         for f in [ex.submit(run, m) for m in modes]:
             f.result()
     print(f"[PASS] E2E 10: byte-exact under {len(modes)} hostile-server / crash scenarios")
