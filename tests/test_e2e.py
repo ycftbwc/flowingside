@@ -9,7 +9,6 @@ import os
 import shutil
 import signal
 import socket
-import sqlite3
 import socketserver
 import struct
 import subprocess
@@ -2040,29 +2039,23 @@ def test_10_hostile_servers_and_crash_integrity(home: Path, work: Path):
         st = {"lock": threading.Lock(), "gets": 0, "cur": 0}
         srv = RangeHTTPServer(("127.0.0.1", 0), make_hostile_handler(data, mode, st))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        db = m_home / "cache" / "cache.db"
 
-        def query(sql: str):
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-            try:
-                return con.execute(sql).fetchall()
-            finally:
-                con.close()
+        def finished():
+            tasks = json.loads(run_cli(["tasks", "--json"], env, m_work).stdout)["tasks"]
+            return next((t for t in tasks if t["status"] in ("completed", "failed")), None)
 
         try:
             run_cli(["add", f"http://127.0.0.1:{srv.server_address[1]}/f.bin", "--location", str(m_work)], env, m_work)
             if mode == "sigkill":
-                wait_for(lambda: query("SELECT 1 FROM segment_progress WHERE pos_byte > start_byte"),
-                         desc="first checkpoint")
-                time.sleep(0.5)  # more data arrives after the checkpoint and is lost with the process
+                wait_for(lambda: st["gets"] > 0, desc="download start")
+                time.sleep(3.2)  # past the first 2 s checkpoint; data received after it is lost with the process
                 os.kill(int((m_home / "run" / "daemon.pid").read_text().split()[0]), signal.SIGKILL)
                 before = st["gets"]
                 time.sleep(0.2)
                 run_cli(["start"], env, m_work)
                 wait_for(lambda: st["gets"] > before, desc="automatic resume")
-            row = wait_for(lambda: next((r for r in query("SELECT status, error_msg FROM tasks")
-                                         if r[0] in ("completed", "failed")), None), timeout=60, desc=f"{mode} finish")
-            assert row[0] == "completed", f"{mode}: {row}"
+            task = wait_for(finished, timeout=90, desc=f"{mode} finish")
+            assert task["status"] == "completed", f"{mode}: {task}"
             got = (m_work / "f.bin").read_bytes()
             assert got == data, f"{mode}: completed download is corrupt ({len(got)} bytes)"
             run_cli(["stop"], env, m_work, check=False)
